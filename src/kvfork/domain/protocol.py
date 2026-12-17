@@ -1,0 +1,95 @@
+r"""kvfork のプログラムと話す 1 行 1 命令の決まり（命令の文字の逃がし方と、返事の読み方）。
+
+命令は 1 行で送るので、本文の改行は \n、バックスラッシュは \\ と書く。欄はタブで区切るので、欄の中のタブは空白にする。
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+NONE = "9999"  # 一覧の外の予約番号（「まだ手がかりが無い」などに使う）。一覧の番号は 0000..9998
+MAX_TOP = 3  # Q で読める番号の件数の上限（プログラムの MAX_TOP と同じ）
+MAX_JUDGE = 16  # J で 1 命令に送れる候補の上限（プログラムの MAX_JUDGE と同じ）
+
+
+@dataclass(frozen=True)
+class Answer:
+    """Q の返事（番号の上位と確率）。
+
+    Attributes:
+        ids: 1 本目の一覧の番号（確率の高い順）。
+        probs: ids と同じ並びの確率。
+        alt_ids: 2 本目の一覧の番号（2 本目を読ませていなければ空）。
+        alt_probs: alt_ids と同じ並びの確率。
+    """
+
+    ids: tuple[str, ...]
+    probs: tuple[float, ...]
+    alt_ids: tuple[str, ...] = ()
+    alt_probs: tuple[float, ...] = ()
+
+
+def escape(text: str) -> str:
+    r"""命令の本文に入れる文字の \ と改行を逃がす（プログラムの unescape で元に戻る）。
+
+    Args:
+        text: 元の文字。
+
+    Returns:
+        1 行に収まる文字。
+    """
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def field(text: str) -> str:
+    """タブで区切る命令の欄に入れる文字にする（タブは空白にしてから逃がす）。
+
+    Args:
+        text: 元の文字。
+
+    Returns:
+        欄に入れる文字。
+    """
+    return escape(text.replace("\t", " "))
+
+
+def _numbers(ids: str, probs: str) -> tuple[tuple[str, ...], tuple[float, ...]]:
+    """カンマ区切りの番号と確率を、同じ長さの組にする。"""
+    if not ids:
+        return (), ()
+    numbers = tuple(ids.split(","))
+    values = tuple(float(p) for p in probs.split(","))
+    if len(numbers) != len(values):
+        raise ValueError(f"番号と確率の数が合いません: {ids!r} {probs!r}")
+    return numbers, values
+
+
+def parse_answer(fields: Sequence[str]) -> Answer:
+    """Q の返事の欄（OK の後ろ）を読む。
+
+    Args:
+        fields: 番号のカンマ区切り、確率のカンマ区切り、内訳（名前=値）の欄。
+
+    Returns:
+        番号と確率。2 本目の一覧があれば alt_ids・alt_probs も入る。
+
+    Raises:
+        ValueError: 欄が足りないか、番号と確率の数が合わない場合。
+    """
+    if len(fields) < 2:
+        raise ValueError(f"Q の返事の形が違います: {list(fields)}")
+    ids, probs = _numbers(fields[0], fields[1])
+    info = dict(x.split("=", 1) for x in fields[2:] if "=" in x)
+    alt_ids, alt_probs = _numbers(info.get("alt_ids", ""), info.get("alt_p", ""))
+    return Answer(ids, probs, alt_ids, alt_probs)
+
+
+def parse_probs(fields: Sequence[str]) -> list[float]:
+    """J の返事の欄（OK の後ろ）から、候補ごとの「はい」の確率を読む。
+
+    Args:
+        fields: 確率のカンマ区切りと内訳の欄。
+
+    Returns:
+        候補と同じ並びの確率。
+    """
+    return [float(x) for x in fields[0].split(",")]

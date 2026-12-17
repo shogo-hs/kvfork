@@ -1,0 +1,69 @@
+"""命令の文字の逃がし方・返事の読み方・一覧の番号と 2 本の合わせ方を確かめる。"""
+
+import pytest
+
+from kvfork import (
+    Answer,
+    escape,
+    field,
+    listing,
+    merge,
+    numbered,
+    parse_answer,
+    parse_probs,
+    reversed_listing,
+    reversed_numbers,
+)
+
+
+def test_escape_keeps_a_command_on_one_line() -> None:
+    assert escape("a\\b\nc\td") == "a\\\\b\\nc\td"
+    assert field("a\\b\nc\td") == "a\\\\b\\nc d"  # 欄の中のタブは空白にする
+
+
+def test_parse_answer_reads_one_or_two_views() -> None:
+    one = parse_answer(["0001,9999", "0.6,0.4", "suffix_n=3", "read_ms=10"])
+    assert one == Answer(("0001", "9999"), (0.6, 0.4))
+    two = parse_answer(["0001", "1.0", "out_ms=1", "alt_ids=0002,0000", "alt_p=0.7,0.3", "ms=5"])
+    assert two.alt_ids == ("0002", "0000") and two.alt_probs == (0.7, 0.3)
+
+
+def test_parse_answer_rejects_a_broken_reply() -> None:
+    with pytest.raises(ValueError, match="形"):
+        parse_answer(["0001"])
+    with pytest.raises(ValueError, match="数が合いません"):
+        parse_answer(["0001,0002", "0.5"])
+    with pytest.raises(ValueError, match="数が合いません"):
+        parse_answer(["0001", "1.0", "alt_ids=0001", "alt_p=0.5,0.5"])
+
+
+def test_parse_probs_reads_the_judge_reply() -> None:
+    assert parse_probs(["0.9,0.05", "head_n=3"]) == [0.9, 0.05]
+
+
+def test_numbered_gives_four_digit_numbers_in_order() -> None:
+    assert numbered(["a", "b"]) == {"0000": "a", "0001": "b"}
+
+
+def test_numbered_rejects_9999_rows() -> None:
+    assert len(numbered(["x"] * 9998)) == 9998  # 0000〜9998 なら予約番号に届かない
+    with pytest.raises(ValueError, match="9999"):
+        numbered(["x"] * 9999)
+
+
+def test_the_second_view_is_the_reversed_list_numbered_again() -> None:
+    rows = numbered(["a", "b", "c"])
+    assert listing(rows) == "0000 a\n0001 b\n0002 c"
+    assert reversed_listing(rows) == "0000 c\n0001 b\n0002 a"
+    assert reversed_numbers(3) == {"0000": "0002", "0001": "0001", "0002": "0000"}
+
+
+def test_merge_of_one_view_drops_unknown_numbers_and_keeps_the_order() -> None:
+    got = merge(Answer(("0001", "7777", "9999", "0000"), (0.5, 0.3, 0.15, 0.05)), 2, 2)
+    assert got == [("0001", 0.5), ("9999", 0.15)]
+
+
+def test_merge_of_two_views_averages_on_the_first_numbers() -> None:
+    answer = Answer(("0000", "9999"), (0.6, 0.4), ("0000", "9999"), (0.9, 0.1))
+    # 2 本目の 0000 は、3 行の一覧の 1 本目の 0002
+    assert merge(answer, 3, 3) == [("0002", 0.45), ("0000", 0.3), ("9999", 0.25)]
