@@ -13,3 +13,4 @@
 
 - [0001: ADR で設計判断を記録する](./0001-record-architecture-decisions.md) - 承認済み(accepted)
 - [0002: テンプレートの設計の決まりを引き継ぐ](./0002-adopt-template-baseline.md) - 承認済み(accepted)
+- [0003: kvfork を利用先から切り出し、プログラム（server）とクライアント（client）に分ける](./0003-split-server-and-client.md) - 承認済み(accepted)
