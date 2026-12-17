@@ -1,0 +1,61 @@
+# kvfork
+
+長い候補の一覧を KV キャッシュに持ち続け、話している途中の文字から候補の確率を読む llama.cpp のプログラムとクライアント
+
+目的・対象ユーザー・成功状態は [docs/product/vision.md](docs/product/vision.md) に書く。
+
+## 前提
+
+- [uv](https://docs.astral.sh/uv/) 0.10.7 以上（Python は `.python-version` の版を uv が入れる。CI も同じ版を使う）
+- Codex か Claude Code で開発する場合、規約は [AGENTS.md](AGENTS.md)
+
+## セットアップ
+
+clone したら、次の 2 つを実行する。
+
+```bash
+uv sync --locked --dev              # 依存を uv.lock どおりに入れる
+uv run pre-commit install           # コミット前と push 前の検査を入れる
+```
+
+環境変数が要るときは `.env.example` を `.env` にコピーして値を書き、`uv run --env-file .env <コマンド>` で読み込む。`.env` はコミットしない。
+
+## よく使うコマンド
+
+```bash
+uv run ruff format .                # 整形
+uv run ruff check .                 # lint（関数の複雑さ 10 まで）
+uv run mypy .                       # 型の検査
+uv run lint-imports                 # 層の依存方向の検査
+uv run deptry src                   # 依存の過不足の検査
+uv run pytest -q                    # テスト（カバレッジ 80% 以上）
+uv run mutmut run '<モジュール>.x*'  # モジュールの関数に変異を入れる（前に mutants/ を消す。関数 1 つなら '<モジュール>.x_<関数>__mutmut_*'）
+uv run mutmut results               # テストが落とせなかった変異の一覧（中身は mutmut show <名前>）
+uv run python tools/code_graph.py --base <変更前の src> --head src   # 関係の差分を手元で見る
+uv run python tools/changed_functions.py --base <変更前の src> --head src   # 中身の変わった関数を mutmut の名前で出す
+uv run python tools/changed_functions.py --base <変更前の src> --head src --mutants mutants   # そのうち変えた行に入る変異を出す（先に mutmut run __prepare_only__ で mutants/ を作る）
+```
+
+品質ゲートは CI（`.github/workflows/ci.yml`）でも同じものを流す。PR には、CI がコードの関係の差分（増えた・消えた・引数が変わった関数、モジュールの依存の増減）と、PR で足した・変えた行の変異のうちテストが落とせなかったもの（ミューテーションテスト。CI は落とさない。変異を流すのは 15 分で打ち切り、確かめていない変異をコメントに出す）をコメントする。
+
+## 構成
+
+```text
+src/kvfork/   # adapters -> application -> ports -> domain の 4 層（依存はこの向きだけ）
+tests/                    # unit/・integration/ と、tools/ のテスト
+tools/code_graph.py       # PR の関係の差分を作るスクリプト（テンプレート由来）
+tools/changed_functions.py  # PR で中身の変わった関数と、変えた行に入る変異を出すスクリプト（テンプレート由来。mutation ジョブが使う）
+docs/adr/                 # 設計判断の記録
+docs/product/vision.md    # 何のために作るか
+.agents/skills/           # エージェントの手順書（.claude/skills はそこへの symlink）
+```
+
+## テンプレートの更新を取り込む
+
+このプロジェクトは [python-project-template](https://github.com/shogo-hs/python-project-template) から作った。`AGENTS.md`・`.agents/skills/`・`tools/`・CI と pre-commit の設定・`pyproject.toml` はテンプレートに追従する。`tools/` を直したいときは、テンプレートに PR を出す。
+
+```bash
+uvx copier check-update             # 新しい版があるかを見る
+```
+
+取り込むときは、エージェントに「テンプレートの更新を取り込んで」と頼む（template-update スキル）。
