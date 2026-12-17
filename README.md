@@ -32,7 +32,7 @@ FAQ のような数百〜数千件の候補の一覧に 4 桁の番号を振っ�
 
 ```text
 server/                   # プログラム（GPU の機械で動かす。ルートのパッケージとは別の環境）
-  kvfork_server.py        #   標準入出力の 1 行 1 命令で話す 1 ファイルのプログラム
+  kvfork_server.py        #   標準入出力で 1 行 1 命令をやり取りする 1 ファイルのプログラム
   pyproject.toml・uv.lock  #   llama-cpp-python と numpy の環境（CUDA 対応でビルドする）
   Dockerfile              #   socat で TCP の 9100 番に出すコンテナ
 src/kvfork/               # クライアント（依存は標準ライブラリだけ）
@@ -197,7 +197,7 @@ uv sync --locked --dev              # 依存を uv.lock どおりに入れる
 uv run pre-commit install           # コミット前と push 前の検査を入れる
 ```
 
-テストは GPU も llama-cpp-python も使わない（server は llama_cpp を空のモジュールで代えて読み込み、client は偽のプログラムと話す）。
+テストは GPU も llama-cpp-python も使わない（server は llama_cpp を空のモジュールで代えて読み込み、client は偽のプログラムにつなぐ）。
 
 ### よく使うコマンド
 
