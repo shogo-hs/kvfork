@@ -23,6 +23,8 @@ dev = [
   "import-linter>=2.15",
   "mutmut>=3.9.0",
   "mypy>=2.4",
+  # server/kvfork_server.py をテストと mypy で読むため（パッケージ kvfork は numpy を使わない。ADR 0003）
+  "numpy>=2.5.5",
   "pre-commit>=4.7",
   "pytest>=9.2",
   "pytest-cov>=7.1",

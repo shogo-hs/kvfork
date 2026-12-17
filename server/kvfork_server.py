@@ -1,0 +1,683 @@
+r"""kvfork のプログラム: 長い一覧を読ませたままの LLM に、話している途中の文字を足して、候補の番号の確率を読む。
+
+llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま呼ぶ ctypes）で動かす。1 つのモデルで次の 3 つを受ける。
+
+- 先読み: 一覧（候補に 4 桁の番号を振ったもの）までの先頭部分を一覧の系列に読ませ、発話はそのコピー（発話の系列）に
+  足し続け、候補を読むときだけ別の系列に枝分かれさせて、読み終えたら捨てる。番号は書き出させず、桁ごとの確率を
+  ビーム探索で読む。--views 2 のときは、並びを変えた 2 本目の一覧も持ち、2 本を同じ batch で読む。
+- 判定: 指示と発話の文字を判定の系列に読ませ、候補ごとに枝分かれさせて末尾だけを読ませ、次のトークンが「はい」で
+  ある確率を読む。終わったら捨てる。
+- 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
+  系列）に続きを読ませて、貪欲法で文章を作る。1 命令で作るのは STEP トークンまでで、続きは次の命令で作る（書き出しの
+  系列を命令の間で持ち越す）。1 命令で長く GPU を占めると、先読みと判定が待たされるため。
+
+どの系列も途中から巻き戻さない。系列の途中から後ろだけを消せないモデル（状態を持つ層のあるハイブリッドのモデル）でも
+動くように、系列は丸ごと消すか、丸ごと写すだけにしている。
+
+系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
+
+    1 本目の一覧    0..7      0 が一覧まで、1..3 が番号の枝、4..6 が枝の入れ替え用、7 が発話
+    判定            8..24     8 が判定の頭、9..24 が候補（MAX_JUDGE 本）
+    書き出し        +2 本     頭と続き（--gen のときだけ）
+    2 本目の一覧    +8 本     1 本目と同じ並び（--views 2 のときだけ）
+
+標準入力の 1 行 = 1 命令（本文の改行は \n、バックスラッシュは \\ と書く）。命令ごとに標準出力へ 1 行返す
+（「OK タブ 本文 タブ ms=<時間>」か「ERR タブ <理由>」）。起動してモデルを読み終えたら READY を出す。
+    P <文>              全部を空にして <文> を 1 本目の一覧の系列に読む（特殊トークンを解釈する。会話の書式つきの、
+                        一覧までの先頭部分）。2 本目の一覧と書き出しの系列も消える
+    P1 <文>             2 本目の一覧（1 本目の並びを変えたもの）を 2 本目の系列に読む（--views 2 のときだけ。P のあとに送る）。
+                        読んだあとは R・A が両方の一覧に効き、Q は 2 本目の上位を alt_ids・alt_p に足して返す
+    R                   発話を空にする（発話の系列を一覧の系列から作り直す）
+    A <文>              発話の末尾に <文> を足す（ただの文字として読む）
+    Q <件数> <文>[タブ<締めくくり>]
+                        発話までの状態を枝分かれさせ、<文>（ただの文字。途中の文字）と <締めくくり>（特殊トークンを
+                        解釈する）を読ませて、4 桁の番号の上位 <件数> 個（1〜MAX_TOP）と確率を返す。
+                        タブが無ければ <文> 全体を締めくくりとして読む。返事は「番号,… タブ 確率,… タブ 内訳…」
+    J <頭>タブ<候補 1>タブ<候補 2>...
+                        判定: <頭> を判定の系列に読ませ、候補ごとに枝分かれさせて <候補> をまとめて読ませ、
+                        次のトークンが「はい」である確率を「はい」と「いいえ」の 2 つの中で比べて返す
+                        （候補は 1〜MAX_JUDGE 件。どれも特殊トークンを解釈する）
+    S <上限>タブ<頭>タブ<続き>
+                        書き出しを始める（--gen のときだけ）: <頭> を頭の系列に読ませ（前の S と同じ頭なら読み直さない）、
+                        そのコピーに <続き> を読ませて、STEP トークンまで作る（どちらも特殊トークンを解釈する）。
+                        作るのは全部で <上限> トークンまで
+    C                   書き出しの続きを STEP トークンまで作る（--gen のときだけ）
+    S と C の返事は「<状態>タブ<ここまでの文字（JSON の文字列）>タブn=<作ったトークン数>」。状態は more（続きがある）・
+    end（終わりのトークンで止まった）・limit（上限で止まった）。止まったら書き出しの系列を捨てる
+
+使い方（GPU のある機械で。このフォルダの pyproject.toml の環境を使う）:
+    CMAKE_ARGS=-DGGML_CUDA=on uv sync
+    uv run python kvfork_server.py <モデルの gguf> <文脈の長さ> [--views 1|2] [--gen] [--kv q8_0|f16]
+    文脈の長さは、一覧（2 本なら 2 本の合計）に発話・判定・書き出しの分を足した長さにする。
+    系列ごとに状態を持つ層があると、系列を増やすほど GPU のメモリが増える（--views 2 と --gen は必要なときだけ付ける）
+"""
+
+import argparse
+import ctypes
+import json
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+import llama_cpp as lc  # type: ignore[import-not-found]
+import numpy as np
+
+N_BATCH = 2048
+LIVE = 7  # 1 本目の一覧の発話の系列。0 が一覧まで、1..3 が番号の枝、4..6 が入れ替え用
+JUDGE = LIVE + 1  # 判定の頭。JUDGE+1..JUDGE+MAX_JUDGE が判定の候補
+MAX_JUDGE = 16  # 1 命令で判定する候補の上限（系列ごとに状態を持つ層があると、系列を増やすほどメモリが増える）
+MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝と入れ替え用で 2*MAX_TOP 本の系列を使う）
+DIGITS = 4  # 番号の桁数
+STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
+KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
+
+
+@dataclass
+class View:
+    """一覧 1 本ぶんの系列と、読んだ長さ。
+
+    Attributes:
+        base: 一覧までを読む系列。
+        first: 番号の枝の先頭の系列（first から MAX_TOP 本が枝、その後ろ MAX_TOP 本が入れ替え用）。
+        live: 発話を足していく系列。
+        n_base: 一覧までのトークン数。
+        n_live: 発話まで足したトークン数。
+        loaded: 一覧を読んだか。
+    """
+
+    base: int
+    first: int
+    live: int
+    n_base: int = 0
+    n_live: int = 0
+    loaded: bool = False
+
+
+@dataclass
+class Beam:
+    """ビーム探索の候補 1 本。
+
+    Attributes:
+        number: ここまでに決めた桁。
+        logp: その桁の並びの対数確率。
+    """
+
+    number: str
+    logp: float
+
+
+@dataclass(frozen=True)
+class Layout:
+    """機能ごとの系列の番号。
+
+    Attributes:
+        views: 一覧ごとの (一覧の系列, 番号の枝の先頭, 発話の系列)。1 本目は常に (0, 1, LIVE)。
+        gen_head: 書き出しの頭の系列（続きはその次）。--gen でなければ None。
+        n_seq: 使う系列の数（文脈に確保する系列の数）。
+    """
+
+    views: tuple[tuple[int, int, int], ...]
+    gen_head: int | None
+    n_seq: int
+
+
+def layout(views: int, gen: bool) -> Layout:
+    """系列の番号を、1 本目の一覧 → 判定 → 書き出し → 2 本目の一覧の順に詰めて決める。
+
+    1 本目の一覧と判定は常に持つ。書き出しと 2 本目の一覧は、使うときだけ足す（系列ごとにメモリを使うため）。
+
+    Args:
+        views: 一覧の本数（1 か 2）。
+        gen: 書き出しの系列を持つか。
+
+    Returns:
+        系列の番号。
+
+    Raises:
+        ValueError: 一覧の本数が 1 でも 2 でもない場合。
+    """
+    if views not in (1, 2):
+        raise ValueError("一覧は 1 本か 2 本")
+    out = [(0, 1, LIVE)]
+    nxt = JUDGE + 1 + MAX_JUDGE
+    gen_head = None
+    if gen:
+        gen_head, nxt = nxt, nxt + 2
+    if views == 2:
+        out.append((nxt, nxt + 1, nxt + 1 + 2 * MAX_TOP))
+        nxt += 2 + 2 * MAX_TOP
+    return Layout(tuple(out), gen_head, nxt)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """起動の引数を読む。
+
+    Args:
+        argv: プログラム名を除いた引数。
+
+    Returns:
+        model・n_ctx・views・gen・kv を持つ値。
+    """
+    p = argparse.ArgumentParser(description="kvfork のプログラム（標準入出力の 1 行 1 命令）")
+    p.add_argument("model", help="モデルの gguf")
+    p.add_argument("n_ctx", type=int, help="文脈の長さ（トークン）")
+    p.add_argument("--views", type=int, choices=(1, 2), default=1, help="一覧の本数（既定 1）")
+    p.add_argument("--gen", action="store_true", help="書き出し（S・C）の系列を持つ")
+    p.add_argument("--kv", choices=KV_TYPES, default="q8_0", help="KV キャッシュの型（既定 q8_0）")
+    return p.parse_args(argv)
+
+
+def unescape(text: str) -> str:
+    r"""命令の本文の \n と \\ を元の文字に戻す。
+
+    Args:
+        text: 命令の本文。
+
+    Returns:
+        元の文字。
+    """
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 1
+            out.append("\n" if text[i] == "n" else text[i])
+        else:
+            out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+class Fork:
+    """一覧と発話を読んだ状態と、書き出しの途中の状態を持ち、枝分かれで確率を読む。"""
+
+    def __init__(
+        self, model_path: str, n_ctx: int, views: int = 1, gen: bool = False, kv: str = "q8_0"
+    ) -> None:
+        lay = layout(views, gen)
+        lc.llama_backend_init()
+        mp = lc.llama_model_default_params()
+        mp.n_gpu_layers = 999
+        model = lc.llama_model_load_from_file(model_path.encode(), mp)
+        if not model:
+            raise RuntimeError(f"モデルを読めません: {model_path}")
+        self._vocab = lc.llama_model_get_vocab(model)
+        cp = lc.llama_context_default_params()
+        cp.n_ctx = n_ctx
+        cp.n_batch = N_BATCH
+        cp.n_seq_max = lay.n_seq
+        # q8_0 は f16 より KV のメモリが少ない。V を量子化すると flash attention が要るが、既定の自動で有効になる
+        cp.type_k = cp.type_v = getattr(lc, "GGML_TYPE_" + kv.upper())
+        # 系列が先頭部分を共有するので、枝分かれは中身をコピーせず印を付けるだけで済む
+        cp.kv_unified = True
+        self._ctx = lc.llama_init_from_model(model, cp)
+        if not self._ctx:
+            raise RuntimeError("文脈を作れません（メモリが足りないか、文脈の長さが大きすぎる）")
+        self._model = model
+        self._mem = lc.llama_get_memory(self._ctx)
+        self._n_vocab = lc.llama_vocab_n_tokens(self._vocab)
+        self._batch = lc.llama_batch_init(N_BATCH, 0, 1)
+        self._digits = np.array([self._single(str(d)) for d in range(10)])
+        # 「はい」「いいえ」の頭のトークン（判定は、この 2 つの中で「はい」の確率を読む）
+        self._yes = self._tokenize("はい", special=False)[0]
+        self._no = self._tokenize("いいえ", special=False)[0]
+        self._init_state(lay)
+
+    def _init_state(self, lay: Layout) -> None:
+        """系列の割り当てと、命令の間で持ち越す状態を用意する（モデルに触れない）。"""
+        self._views = [View(*v) for v in lay.views]
+        self._gen_head = lay.gen_head
+        self._head = ""  # 書き出しの頭の系列に読ませた頭
+        self._n_head = 0
+        # 書き出しの途中（位置・次のトークン・作った数・上限）
+        self._gen: dict[str, int] | None = None
+        self._out = b""
+
+    def _single(self, text: str) -> int:
+        tokens = self._tokenize(text, special=False)
+        if len(tokens) != 1:
+            raise RuntimeError(f"{text!r} が 1 トークンではありません")
+        return tokens[0]
+
+    def _tokenize(self, text: str, special: bool) -> list[int]:
+        raw = text.encode()
+        buf = (lc.llama_token * (len(raw) + 16))()
+        n = lc.llama_tokenize(self._vocab, raw, len(raw), buf, len(buf), special, special)
+        if n < 0:
+            raise RuntimeError("文字をトークンにできません")
+        return list(buf[:n])
+
+    def _feed(self, tokens: list[int], seq: int, pos: int) -> None:
+        """トークンを 1 つの系列の pos から順に読ませる（出力は各 batch の最後の行だけ残す）。"""
+        b = self._batch
+        for start in range(0, len(tokens), N_BATCH):
+            part = tokens[start : start + N_BATCH]
+            for i, token in enumerate(part):
+                b.token[i] = token
+                b.pos[i] = pos + start + i
+                b.n_seq_id[i] = 1
+                b.seq_id[i][0] = seq
+                b.logits[i] = i == len(part) - 1
+            b.n_tokens = len(part)
+            if lc.llama_decode(self._ctx, b) != 0:
+                raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
+
+    def _logits(self, row: int) -> np.ndarray:
+        ptr = lc.llama_get_logits_ith(self._ctx, row)
+        return np.ctypeslib.as_array(ptr, shape=(self._n_vocab,))
+
+    def _digit_logps(self, row: int) -> np.ndarray:
+        """次のトークンが数字 0〜9 である対数確率を、row 番目の出力から読む。"""
+        logits = self._logits(row).astype(np.float64)
+        top = logits.max()
+        logps: np.ndarray = logits[self._digits] - top - np.log(np.exp(logits - top).sum())
+        return logps
+
+    def _rm(self, seqs: range) -> None:
+        for seq in seqs:
+            lc.llama_memory_seq_rm(self._mem, seq, -1, -1)
+
+    def load(self, text: str) -> str:
+        """全部を空にして、一覧までの先頭部分を 1 本目の一覧の系列に読ませる（2 本目の一覧と書き出しも消える）。
+
+        Args:
+            text: 会話の書式つきの先頭部分。
+
+        Returns:
+            返事の本文。
+        """
+        lc.llama_memory_clear(self._mem, True)
+        for v in self._views:
+            v.n_base = v.n_live = 0
+            v.loaded = False
+        self._head, self._gen = "", None  # 書き出しの系列も消えた
+        n = self._load_view(self._views[0], text)
+        return f"n={n}\t" + self.reset()
+
+    def load_alt(self, text: str) -> str:
+        """2 本目の一覧（1 本目の並びを変えたもの）を 2 本目の系列に読ませる。
+
+        Args:
+            text: 会話の書式つきの先頭部分。
+
+        Returns:
+            返事の本文。
+
+        Raises:
+            ValueError: 2 本目の系列が無い（--views 2 で起動していない）か、1 本目をまだ読んでいない場合。
+        """
+        if len(self._views) < 2:
+            raise ValueError("2 本目の一覧は --views 2 で起動したときだけ読めます")
+        if not self._views[0].loaded:
+            raise ValueError("先に P で 1 本目の一覧を読ませてください")
+        v = self._views[1]
+        self._rm(range(v.base, v.live + 1))
+        n = self._load_view(v, text)
+        self._reset_view(v)
+        return f"n={n}\ttotal={v.n_live}"
+
+    def _load_view(self, v: View, text: str) -> int:
+        tokens = self._tokenize(text, special=True)
+        self._feed(tokens, v.base, 0)
+        v.n_base, v.loaded = len(tokens), True
+        return len(tokens)
+
+    def _loaded(self) -> list[View]:
+        return [v for v in self._views if v.loaded]
+
+    def _reset_view(self, v: View) -> None:
+        lc.llama_memory_seq_rm(self._mem, v.live, -1, -1)
+        lc.llama_memory_seq_cp(self._mem, v.base, v.live, -1, -1)
+        v.n_live = v.n_base
+
+    def reset(self) -> str:
+        """発話を空にする（発話の系列を一覧の系列から作り直す。読んだ一覧すべて）。
+
+        Returns:
+            返事の本文。
+        """
+        for v in self._loaded():
+            self._reset_view(v)
+        return f"total={self._views[0].n_live}"
+
+    def append(self, text: str) -> str:
+        """発話の末尾に文字を足す（読んだ一覧すべて）。
+
+        Args:
+            text: 足す文字。
+
+        Returns:
+            返事の本文。
+        """
+        tokens = self._tokenize(text, special=False)
+        for v in self._loaded():
+            self._feed(tokens, v.live, v.n_live)
+            v.n_live += len(tokens)
+        return f"n={len(tokens)}\ttotal={self._views[0].n_live}"
+
+    def ask(self, top: int, plain: str, tail: str) -> str:
+        """発話までの状態を枝分かれさせ、番号の上位と確率を読む（2 本目の一覧があれば、同じ batch で 2 本とも読む）。
+
+        Args:
+            top: 返す件数（1〜MAX_TOP）。
+            plain: ただの文字として読ませる途中の文字。
+            tail: 特殊トークンを解釈して読ませる締めくくり。
+
+        Returns:
+            返事の本文（番号のカンマ区切り、確率のカンマ区切り、内訳。2 本目があれば alt_ids・alt_p）。
+
+        Raises:
+            ValueError: 件数が範囲外か、読ませる文字が空の場合。
+        """
+        if not 1 <= top <= MAX_TOP:
+            raise ValueError(f"件数は 1〜{MAX_TOP}")  # 超えると発話の系列を壊す
+        suffix = self._tokenize(plain, special=False) + self._tokenize(tail, special=True)
+        if not suffix:
+            raise ValueError("締めくくりが空")
+        started = time.perf_counter()
+        views = self._loaded()
+        for v in views:
+            self._rm(range(v.first, v.first + 2 * top))
+            lc.llama_memory_seq_cp(self._mem, v.live, v.first, -1, -1)
+            self._feed(suffix[:-1], v.first, v.n_live)
+        # 締めくくりの最後のトークンは、一覧ごとの枝に同じ batch で読ませ、番号の 1 桁目の確率をまとめて得る
+        pos = [v.n_live + len(suffix) - 1 for v in views]
+        self._decode_rows([suffix[-1]] * len(views), [v.first for v in views], pos)
+        read_ms = (time.perf_counter() - started) * 1000
+        found = self._search(views, top, [p + 1 for p in pos])
+        out_ms = (time.perf_counter() - started) * 1000 - read_ms
+        for v in views:  # 枝の系列を残さない（文脈を占めて、判定や書き出しが落ちやすくなる）
+            self._rm(range(v.first, v.first + 2 * top))
+        parts = [
+            ",".join(b.number for b in found[0]),
+            ",".join(f"{np.exp(b.logp):.6f}" for b in found[0]),
+        ]
+        parts += [f"suffix_n={len(suffix)}", f"read_ms={read_ms:.0f}", f"out_ms={out_ms:.0f}"]
+        if len(found) > 1:
+            parts.append("alt_ids=" + ",".join(b.number for b in found[1]))
+            parts.append("alt_p=" + ",".join(f"{np.exp(b.logp):.6f}" for b in found[1]))
+        return "\t".join(parts)
+
+    def _decode_rows(self, tokens: list[int], seqs: list[int], pos: list[int]) -> None:
+        """トークンを 1 つずつ、対応する系列と位置に読ませ、すべての行の出力を残す（行 i の確率は _digit_logps(i)）。"""
+        b = self._batch
+        for i, (token, seq, p) in enumerate(zip(tokens, seqs, pos, strict=True)):
+            b.token[i] = token
+            b.pos[i] = p
+            b.n_seq_id[i] = 1
+            b.seq_id[i][0] = seq
+            b.logits[i] = True
+        b.n_tokens = len(tokens)
+        if lc.llama_decode(self._ctx, b) != 0:
+            raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
+
+    def _search(self, views: list[View], top: int, pos: list[int]) -> list[list[Beam]]:
+        """一覧ごとに枝の系列を候補にして、番号の上位をビーム探索で決める（一覧どうしは同じ batch で進める）。"""
+        beams = [[Beam("", 0.0)] for _ in views]
+        logps = [[self._digit_logps(i)] for i in range(len(views))]
+        for step in range(DIGITS):
+            for k, v in enumerate(views):
+                scored = sorted(
+                    (
+                        (b.logp + lp[d], i, d)
+                        for i, (b, lp) in enumerate(zip(beams[k], logps[k], strict=True))
+                        for d in range(10)
+                    ),
+                    reverse=True,
+                )[:top]
+                self._reassign(v, [parent for _, parent, _ in scored], top)
+                beams[k] = [
+                    Beam(beams[k][parent].number + str(d), logp) for logp, parent, d in scored
+                ]
+            if step == DIGITS - 1:
+                break  # 最後の桁は確率だけ要る。読ませない
+            tokens, seqs, at = [], [], []
+            for k, v in enumerate(views):
+                for i, b in enumerate(beams[k]):
+                    tokens.append(int(self._digits[int(b.number[-1])]))
+                    seqs.append(v.first + i)
+                    at.append(pos[k] + step)
+            self._decode_rows(tokens, seqs, at)
+            row = 0
+            for k in range(len(views)):
+                logps[k] = [self._digit_logps(row + i) for i in range(len(beams[k]))]
+                row += len(beams[k])
+        return beams
+
+    def _reassign(self, v: View, parents: list[int], top: int) -> None:
+        """候補 i の枝の系列を、親の候補の系列の中身に入れ替える（入れ替え用の系列を経由する）。"""
+        for i, parent in enumerate(parents):
+            lc.llama_memory_seq_cp(self._mem, v.first + parent, v.first + top + i, -1, -1)
+        self._rm(range(v.first, v.first + top))
+        for i in range(len(parents)):
+            lc.llama_memory_seq_cp(self._mem, v.first + top + i, v.first + i, -1, -1)
+            lc.llama_memory_seq_rm(self._mem, v.first + top + i, -1, -1)
+
+    def judge(self, head: str, cands: list[str]) -> str:
+        """判定の頭を読ませ、候補ごとに枝分かれさせて「はい」の確率を読む。
+
+        Args:
+            head: 指示と発話の文字（特殊トークンを解釈する）。
+            cands: 候補ごとの続き（候補・問い・締めくくり。特殊トークンを解釈する）。
+
+        Returns:
+            返事の本文（確率のカンマ区切り、内訳）。
+
+        Raises:
+            ValueError: 候補の数が範囲外か、空の候補があるか、1 つの候補が長すぎる場合。
+        """
+        if not 1 <= len(cands) <= MAX_JUDGE or not all(cands):
+            raise ValueError(f"候補は 1〜{MAX_JUDGE} 件で、空の候補は送れません")
+        started = time.perf_counter()
+        try:
+            probs, n_head = self._judge(head, cands)
+        finally:  # 失敗しても判定用の系列を残さない（残すと文脈を占めて、先読みも落ちやすくなる）
+            self._rm(range(JUDGE, JUDGE + 1 + MAX_JUDGE))
+        ms = (time.perf_counter() - started) * 1000
+        return ",".join(f"{p:.6f}" for p in probs) + f"\thead_n={n_head}\tread_ms={ms:.0f}"
+
+    def _judge(self, head: str, cands: list[str]) -> tuple[list[float], int]:
+        self._rm(range(JUDGE, JUDGE + 1 + MAX_JUDGE))
+        head_tokens = self._tokenize(head, special=True)
+        self._feed(head_tokens, JUDGE, 0)
+        tails = [self._tokenize(c, special=True) for c in cands]
+        probs: list[float] = []
+        i = 0
+        while i < len(tails):  # 候補の続きを、バッチに入る分ずつまとめて読ませる
+            b, n, rows, j = self._batch, 0, [], i
+            while j < len(tails) and n + len(tails[j]) <= N_BATCH:
+                seq = JUDGE + 1 + j
+                lc.llama_memory_seq_cp(self._mem, JUDGE, seq, -1, -1)
+                for k, token in enumerate(tails[j]):
+                    b.token[n] = token
+                    b.pos[n] = len(head_tokens) + k
+                    b.n_seq_id[n] = 1
+                    b.seq_id[n][0] = seq
+                    b.logits[n] = k == len(tails[j]) - 1
+                    n += 1
+                rows.append(n - 1)
+                j += 1
+            if j == i:
+                raise ValueError("候補が長すぎます")
+            b.n_tokens = n
+            if lc.llama_decode(self._ctx, b) != 0:
+                raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
+            for row in rows:
+                logits = self._logits(row)
+                diff = float(logits[self._no]) - float(logits[self._yes])
+                probs.append(1.0 / (1.0 + float(np.exp(diff))))
+            i = j
+        return probs, len(head_tokens)
+
+    def _gen_seqs(self) -> tuple[int, int]:
+        """書き出しの頭と続きの系列。
+
+        Raises:
+            ValueError: --gen で起動していない場合。
+        """
+        if self._gen_head is None:
+            raise ValueError("書き出し（S・C）は --gen で起動したときだけ使えます")
+        return self._gen_head, self._gen_head + 1
+
+    def start(self, limit: int, head: str, rest: str) -> str:
+        """書き出しを始める（頭は前と同じなら読み直さない）。
+
+        Args:
+            limit: 作るトークンの上限（全部で）。
+            head: 指示文の頭（特殊トークンを解釈する。命令の間で残す）。
+            rest: 指示文の続きと締めくくり（特殊トークンを解釈する）。
+
+        Returns:
+            返事の本文（continue_ と同じ形）。
+
+        Raises:
+            ValueError: --gen で起動していないか、上限が 1 未満か、続きが空の場合。
+        """
+        head_seq, gen = self._gen_seqs()
+        if limit < 1 or not rest:
+            raise ValueError("上限は 1 以上で、続きは空にできません")
+        self._drop_gen()
+        if head != self._head:
+            lc.llama_memory_seq_rm(self._mem, head_seq, -1, -1)
+            self._head = ""  # 読ませている途中で失敗しても、読み終えたことにしない
+            tokens = self._tokenize(head, special=True)
+            self._feed(tokens, head_seq, 0)
+            self._head, self._n_head = head, len(tokens)
+        lc.llama_memory_seq_cp(self._mem, head_seq, gen, -1, -1)
+        tokens = self._tokenize(rest, special=True)
+        try:
+            self._feed(tokens, gen, self._n_head)
+        except BaseException:
+            self._drop_gen()
+            raise
+        # 次のトークンは今のうちに選んでおく（命令の間にほかの系列を読むと、出力の欄が上書きされる）
+        self._gen = {
+            "pos": self._n_head + len(tokens),
+            "next": self._argmax(),
+            "n": 0,
+            "limit": limit,
+        }
+        self._out = b""
+        return self.continue_()
+
+    def continue_(self) -> str:
+        """書き出しの続きを STEP トークンまで作る。
+
+        Returns:
+            返事の本文（状態・ここまでの文字（JSON の文字列）・作ったトークン数）。
+
+        Raises:
+            ValueError: --gen で起動していないか、書き出しが始まっていない場合。
+        """
+        _, gen = self._gen_seqs()
+        g = self._gen
+        if g is None:
+            raise ValueError("書き出しが始まっていません（S で始める）")
+        state = "more"
+        try:
+            for _ in range(STEP):
+                if lc.llama_vocab_is_eog(self._vocab, g["next"]):
+                    state = "end"
+                    break
+                if g["n"] >= g["limit"]:
+                    state = "limit"
+                    break
+                self._out += self._piece(g["next"])
+                g["n"] += 1
+                self._feed([g["next"]], gen, g["pos"])
+                g["pos"] += 1
+                g["next"] = self._argmax()
+        except BaseException:
+            self._drop_gen()
+            raise
+        n = g["n"]
+        if state != "more":
+            self._drop_gen()  # 作り終えた系列は残さない（文脈を空ける）
+        text = json.dumps(self._out.decode(errors="replace"), ensure_ascii=False)
+        return f"{state}\t{text}\tn={n}"
+
+    def _drop_gen(self) -> None:
+        _, gen = self._gen_seqs()
+        lc.llama_memory_seq_rm(self._mem, gen, -1, -1)
+        self._gen = None
+
+    def _argmax(self) -> int:
+        return int(np.argmax(self._logits(-1)))  # 温度 0（貪欲法）
+
+    def _piece(self, token: int) -> bytes:
+        buf = ctypes.create_string_buffer(64)
+        n = lc.llama_token_to_piece(self._vocab, token, buf, len(buf), 0, False)
+        if n < 0:
+            raise RuntimeError("トークンを文字にできません")
+        return buf.raw[:n]
+
+
+def handle(fork: Fork, line: str) -> str:
+    """命令 1 行を実行して、返事の本文を返す。
+
+    Args:
+        fork: 状態。
+        line: 命令。
+
+    Returns:
+        返事の本文。
+
+    Raises:
+        ValueError: 知らない命令か、形の合わない命令の場合。
+    """
+    cmd, _, arg = line.partition(" ")
+    match cmd:
+        case "P":
+            return fork.load(unescape(arg))
+        case "P1":
+            return fork.load_alt(unescape(arg))
+        case "R":
+            return fork.reset()
+        case "A":
+            return fork.append(unescape(arg))
+        case "Q":
+            count, _, rest = arg.partition(" ")
+            plain, tab, tail = rest.partition("\t")
+            if not tab:
+                plain, tail = "", rest
+            return fork.ask(int(count), unescape(plain), unescape(tail))
+        case "J":
+            head, *cands = arg.split("\t")
+            return fork.judge(unescape(head), [unescape(c) for c in cands])
+        case "S":
+            limit, head, rest = arg.split("\t")
+            return fork.start(int(limit), unescape(head), unescape(rest))
+        case "C":
+            return fork.continue_()
+    raise ValueError("知らない命令")
+
+
+def serve(fork: Fork, lines: Iterable[str]) -> None:
+    """命令に 1 行ずつ答える（1 つの命令の失敗でプログラムを止めない。呼ぶ側が ERR を見て対処する）。
+
+    Args:
+        fork: 状態。
+        lines: 命令の行を順に返すもの（標準入力）。
+    """
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        started = time.perf_counter()
+        try:
+            body = handle(fork, line)
+            print(f"OK\t{body}\tms={(time.perf_counter() - started) * 1000:.0f}", flush=True)
+        except Exception as e:
+            print(f"ERR\t{type(e).__name__}: {e}".replace("\n", " "), flush=True)
+
+
+def main() -> None:
+    """モデルを読み、標準入力の命令に 1 行ずつ答える。"""
+    args = parse_args(sys.argv[1:])
+    fork = Fork(args.model, args.n_ctx, args.views, args.gen, args.kv)
+    print("READY", flush=True)
+    serve(fork, sys.stdin)
+
+
+if __name__ == "__main__":
+    main()
