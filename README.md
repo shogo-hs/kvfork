@@ -5,6 +5,8 @@ llama.cpp のプログラムと、その Python のクライアント。
 
 目的・対象ユーザー・成功状態は [docs/product/vision.md](docs/product/vision.md) に書く。
 
+紹介の動画（2 分 53 秒、音声つき）: [docs/assets/kvfork-pv.mp4](docs/assets/kvfork-pv.mp4)。ナレーションは音声合成、絵は画像生成。数字は 27B のモデル（4 ビット）・GPU 1 枚・FAQ 1,000 件で測ったもの。
+
 ## 何をするか
 
 FAQ のような数百〜数千件の候補の一覧に 4 桁の番号を振って LLM に読ませておき、話し手の発話が届くたびに
