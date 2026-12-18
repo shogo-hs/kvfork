@@ -1,5 +1,6 @@
 """プログラム（server/kvfork_server.py）の命令の読み方・系列の割り当て・書き出しの区切りを確かめる（LLM は動かさない）。"""
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -8,6 +9,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from kvfork import MAX_JUDGE, MAX_TOP, NONE, escape, field, parse_answer
@@ -220,3 +222,85 @@ def test_the_same_head_is_not_read_again_and_the_limit_stops_writing(
     assert ("feed", 25, 0, 3) in ops  # 頭が変われば読み直す
     with pytest.raises(ValueError, match="上限は 1 以上"):
         f.start(0, "頭", "続き")
+
+
+@pytest.mark.parametrize(
+    ("held", "parents", "out", "copies", "drops"),
+    [
+        ([1, 2, 3], [0, 1, 2], [1, 2, 3], [], []),  # 入れ替えが無ければ何もしない
+        ([1], [0, 0, 0], [1, 2, 3], [(1, 2), (1, 3)], []),  # 1 桁目: 1 本から 3 本に分かれる
+        ([1, 2, 3], [0, 0, 0], [1, 2, 3], [(1, 2), (1, 3)], [2, 3]),  # 子の無い系列を消してから写す
+        ([1, 2, 3], [2, 0, 2], [3, 1, 2], [(3, 2)], [2]),  # 最初の子は親の系列を引き継ぐ
+        ([3, 1], [1, 0], [1, 3], [], []),  # 順番が入れ替わるだけなら写さない
+    ],
+)
+def test_plan_seqs_copies_only_the_extra_children(
+    held: list[int],
+    parents: list[int],
+    out: list[int],
+    copies: list[tuple[int, int]],
+    drops: list[int],
+) -> None:
+    assert program.plan_seqs(held, parents, range(1, 4)) == (out, copies, drops)
+
+
+def test_plan_seqs_needs_a_free_sequence_for_each_extra_child() -> None:
+    with pytest.raises(ValueError, match="足りない"):
+        program.plan_seqs([1], [0, 0], range(1, 2))
+
+
+def _logps(text: str) -> Any:
+    """系列の中身ごとに決まる、数字 0〜9 の対数確率（モデルの代わり）。"""
+    w = np.array(
+        [int(hashlib.sha256(f"{text}{d}".encode()).hexdigest()[:8], 16) + 1 for d in range(10)]
+    )
+    return np.log(w / w.sum())
+
+
+@pytest.mark.parametrize(("views", "top"), [(1, 3), (2, 3), (1, 2), (1, 1)])
+def test_search_matches_a_plain_beam_search_and_reads_each_beam_from_its_own_sequence(
+    monkeypatch: pytest.MonkeyPatch, views: int, top: int
+) -> None:
+    f, _ = bare_fork(monkeypatch, views, gen=False)
+    kv: dict[int, str] = {}  # 系列 → 読ませた中身（KV の代わり）
+    counts = {"cp": 0, "rm": 0}
+
+    def cp(_m: object, a: int, b: int, _c: int, _d: int) -> None:
+        counts["cp"] += 1
+        kv[b] = kv[a]
+
+    def rm(_m: object, s: int, _a: int, _b: int) -> None:
+        counts["rm"] += 1
+        kv.pop(s, None)
+
+    monkeypatch.setattr(program.lc, "llama_memory_seq_cp", cp, raising=False)
+    monkeypatch.setattr(program.lc, "llama_memory_seq_rm", rm, raising=False)
+    f._digits = np.arange(10)  # 数字 d のトークンを d にする
+    vs = f._views[:views]
+    rows = [f"v{k}:" for k in range(views)]  # 締めくくりを読んだ直後の各一覧の出力
+    for k, v in enumerate(vs):
+        kv[v.first] = rows[k]
+
+    def decode_rows(tokens: list[int], seqs: list[int], pos: list[int]) -> None:
+        for token, seq in zip(tokens, seqs, strict=True):
+            kv[seq] += str(token)
+        rows[:] = [kv[seq] for seq in seqs]
+
+    f._decode_rows = decode_rows
+    f._digit_logps = lambda row: _logps(rows[row])
+    found = f._search(vs, top, [10] * views)
+
+    for k, v in enumerate(vs):  # 素直なビーム探索（系列を使わない）と同じ答え
+        beams = [("", 0.0)]
+        for _ in range(program.DIGITS):
+            lps = [_logps(f"v{k}:" + n) for n, _ in beams]
+            scored = sorted(
+                ((lp + lps[i][d], i, d) for i, (_, lp) in enumerate(beams) for d in range(10)),
+                reverse=True,
+            )[:top]
+            beams = [(beams[i][0] + str(d), lp) for lp, i, d in scored]
+        assert [(b.number, b.logp) for b in found[k]] == beams
+        used = {s for s in kv if v.first <= s < v.first + 2 * top}
+        assert used <= set(range(v.first, v.first + top))  # 枝は先頭の top 本だけを使う
+    # 写しは 1 桁ごとに多くて top - 1 回（前は 1 桁ごとに 2*top 回）
+    assert counts["cp"] <= (program.DIGITS - 1) * (top - 1) * views
