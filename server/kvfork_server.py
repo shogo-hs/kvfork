@@ -16,7 +16,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 
 系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
 
-    1 本目の一覧    0..7      0 が一覧まで、1..3 が番号の枝、4..6 が枝の入れ替え用、7 が発話
+    1 本目の一覧    0..7      0 が一覧まで、1..3 が番号の枝、4..6 は使っていない（前は入れ替え用）、7 が発話
     判定            8..24     8 が判定の頭、9..24 が候補（MAX_JUDGE 本）
     書き出し        +2 本     頭と続き（--gen のときだけ）
     2 本目の一覧    +8 本     1 本目と同じ並び（--views 2 のときだけ）
@@ -64,10 +64,10 @@ import llama_cpp as lc  # type: ignore[import-not-found]
 import numpy as np
 
 N_BATCH = 2048
-LIVE = 7  # 1 本目の一覧の発話の系列。0 が一覧まで、1..3 が番号の枝、4..6 が入れ替え用
+LIVE = 7  # 1 本目の一覧の発話の系列。0 が一覧まで、1..3 が番号の枝、4..6 は使っていない（前は入れ替え用）
 JUDGE = LIVE + 1  # 判定の頭。JUDGE+1..JUDGE+MAX_JUDGE が判定の候補
 MAX_JUDGE = 16  # 1 命令で判定する候補の上限（系列ごとに状態を持つ層があると、系列を増やすほどメモリが増える）
-MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝と入れ替え用で 2*MAX_TOP 本の系列を使う）
+MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝に MAX_TOP 本。系列は前の入れ替え用の分も含め 2*MAX_TOP 本を取ったまま）
 DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
@@ -79,7 +79,7 @@ class View:
 
     Attributes:
         base: 一覧までを読む系列。
-        first: 番号の枝の先頭の系列（first から MAX_TOP 本が枝、その後ろ MAX_TOP 本が入れ替え用）。
+        first: 番号の枝の先頭の系列（first から MAX_TOP 本が枝。その後ろ MAX_TOP 本は使っていない）。
         live: 発話を足していく系列。
         n_base: 一覧までのトークン数。
         n_live: 発話まで足したトークン数。
@@ -186,6 +186,46 @@ def unescape(text: str) -> str:
             out.append(text[i])
         i += 1
     return "".join(out)
+
+
+def plan_seqs(
+    held: list[int], parents: list[int], pool: range
+) -> tuple[list[int], list[tuple[int, int]], list[int]]:
+    """ビーム探索で候補が入れ替わるときの、系列の付け替えを決める（モデルに触れない）。
+
+    子を持つ候補の系列は、最初の子がそのまま引き継ぐ（写さない）。同じ親の 2 番目からの子だけを空いた系列に写し、
+    子の無い候補の系列は消す。系列の中身を毎回まるごと写し直すより、写しと削除の回数が少ない
+    （文脈が長いと 1 回の写しが数 ms かかる）。
+
+    Args:
+        held: 今の候補 i を読ませている系列。
+        parents: 新しい候補 j の親（今の候補の番号）。
+        pool: 枝に使ってよい系列（今の候補と新しい候補の数以上の本数）。
+
+    Returns:
+        新しい候補 j を読ませる系列、写す組（元, 先）、消す系列。消してから写す。
+
+    Raises:
+        ValueError: 空いた系列が足りない場合。
+    """
+    kept = {parents[j] for j in range(len(parents))}
+    drops = [seq for i, seq in enumerate(held) if i not in kept]
+    busy = {seq for i, seq in enumerate(held) if i in kept}
+    free = [seq for seq in pool if seq not in busy]
+    out: list[int] = []
+    copies: list[tuple[int, int]] = []
+    taken: set[int] = set()
+    for parent in parents:
+        if parent not in taken:
+            taken.add(parent)
+            out.append(held[parent])
+            continue
+        if not free:
+            raise ValueError("枝に使える系列が足りない")
+        dst = free.pop(0)
+        copies.append((held[parent], dst))
+        out.append(dst)
+    return out, copies, drops
 
 
 class Fork:
@@ -414,6 +454,7 @@ class Fork:
     def _search(self, views: list[View], top: int, pos: list[int]) -> list[list[Beam]]:
         """一覧ごとに枝の系列を候補にして、番号の上位をビーム探索で決める（一覧どうしは同じ batch で進める）。"""
         beams = [[Beam("", 0.0)] for _ in views]
+        seqs = [[v.first] for v in views]  # 候補 i を読ませている系列
         logps = [[self._digit_logps(i)] for i in range(len(views))]
         for step in range(DIGITS):
             for k, v in enumerate(views):
@@ -425,33 +466,44 @@ class Fork:
                     ),
                     reverse=True,
                 )[:top]
-                self._reassign(v, [parent for _, parent, _ in scored], top)
+                parents = [parent for _, parent, _ in scored]
+                if step < DIGITS - 1:  # 最後の桁は読ませないので、系列を付け替えない
+                    seqs[k] = self._reassign(seqs[k], parents, range(v.first, v.first + top))
                 beams[k] = [
                     Beam(beams[k][parent].number + str(d), logp) for logp, parent, d in scored
                 ]
             if step == DIGITS - 1:
                 break  # 最後の桁は確率だけ要る。読ませない
-            tokens, seqs, at = [], [], []
-            for k, v in enumerate(views):
-                for i, b in enumerate(beams[k]):
+            tokens, rows, at = [], [], []
+            for k in range(len(views)):
+                for b, seq in zip(beams[k], seqs[k], strict=True):
                     tokens.append(int(self._digits[int(b.number[-1])]))
-                    seqs.append(v.first + i)
+                    rows.append(seq)
                     at.append(pos[k] + step)
-            self._decode_rows(tokens, seqs, at)
+            self._decode_rows(tokens, rows, at)
             row = 0
             for k in range(len(views)):
                 logps[k] = [self._digit_logps(row + i) for i in range(len(beams[k]))]
                 row += len(beams[k])
         return beams
 
-    def _reassign(self, v: View, parents: list[int], top: int) -> None:
-        """候補 i の枝の系列を、親の候補の系列の中身に入れ替える（入れ替え用の系列を経由する）。"""
-        for i, parent in enumerate(parents):
-            lc.llama_memory_seq_cp(self._mem, v.first + parent, v.first + top + i, -1, -1)
-        self._rm(range(v.first, v.first + top))
-        for i in range(len(parents)):
-            lc.llama_memory_seq_cp(self._mem, v.first + top + i, v.first + i, -1, -1)
-            lc.llama_memory_seq_rm(self._mem, v.first + top + i, -1, -1)
+    def _reassign(self, held: list[int], parents: list[int], pool: range) -> list[int]:
+        """新しい候補に系列を割り当てる（plan_seqs の計画どおりに消して写す）。
+
+        Args:
+            held: 今の候補 i を読ませている系列。
+            parents: 新しい候補 j の親（今の候補の番号）。
+            pool: 枝に使ってよい系列。
+
+        Returns:
+            新しい候補 j を読ませる系列。
+        """
+        out, copies, drops = plan_seqs(held, parents, pool)
+        for seq in drops:
+            lc.llama_memory_seq_rm(self._mem, seq, -1, -1)
+        for src, dst in copies:
+            lc.llama_memory_seq_cp(self._mem, src, dst, -1, -1)
+        return out
 
     def judge(self, head: str, cands: list[str]) -> str:
         """判定の頭を読ませ、候補ごとに枝分かれさせて「はい」の確率を読む。
