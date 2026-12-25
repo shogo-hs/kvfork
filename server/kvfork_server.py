@@ -429,7 +429,7 @@ class Fork:
             ValueError: 件数が範囲外か、読ませる文字が空の場合。
         """
         if not 1 <= top <= MAX_TOP:
-            raise ValueError(f"件数は 1〜{MAX_TOP}")  # 超えると発話の系列を壊す
+            raise ValueError(f"件数は 1〜{MAX_TOP}")  # 枝の系列は一覧ごとに MAX_TOP 本
         suffix = self._tokenize(plain, special=False) + self._tokenize(tail, special=True)
         if not suffix:
             raise ValueError("締めくくりが空")
