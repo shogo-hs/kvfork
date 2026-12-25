@@ -16,10 +16,10 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 
 系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
 
-    1 本目の一覧    0..7      0 が一覧まで、1..3 が番号の枝、4..6 は使っていない（前は入れ替え用）、7 が発話
-    判定            8..24     8 が判定の頭、9..24 が候補（MAX_JUDGE 本）
+    1 本目の一覧    0..4      0 が一覧まで、1..3 が番号の枝、4 が発話
+    判定            5..21     5 が判定の頭、6..21 が候補（MAX_JUDGE 本）
     書き出し        +2 本     頭と続き（--gen のときだけ）
-    2 本目の一覧    +8 本     1 本目と同じ並び（--views 2 のときだけ）
+    2 本目の一覧    +5 本     1 本目と同じ並び（--views 2 のときだけ）
 
 標準入力の 1 行 = 1 命令（本文の改行は \n、バックスラッシュは \\ と書く）。命令ごとに標準出力へ 1 行返す
 （「OK タブ 本文 タブ ms=<時間>」か「ERR タブ <理由>」）。起動してモデルを読み終えたら READY を出す。
@@ -55,6 +55,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 import argparse
 import ctypes
 import json
+import re
 import sys
 import time
 from collections.abc import Iterable
@@ -64,10 +65,10 @@ import llama_cpp as lc  # type: ignore[import-not-found]
 import numpy as np
 
 N_BATCH = 2048
-LIVE = 7  # 1 本目の一覧の発話の系列。0 が一覧まで、1..3 が番号の枝、4..6 は使っていない（前は入れ替え用）
+MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝の系列もこの本数）
+LIVE = MAX_TOP + 1  # 1 本目の一覧の発話の系列。0 が一覧まで、1..MAX_TOP が番号の枝
 JUDGE = LIVE + 1  # 判定の頭。JUDGE+1..JUDGE+MAX_JUDGE が判定の候補
 MAX_JUDGE = 16  # 1 命令で判定する候補の上限（系列ごとに状態を持つ層があると、系列を増やすほどメモリが増える）
-MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝に MAX_TOP 本。系列は前の入れ替え用の分も含め 2*MAX_TOP 本を取ったまま）
 DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
@@ -79,11 +80,12 @@ class View:
 
     Attributes:
         base: 一覧までを読む系列。
-        first: 番号の枝の先頭の系列（first から MAX_TOP 本が枝。その後ろ MAX_TOP 本は使っていない）。
+        first: 番号の枝の先頭の系列（first から MAX_TOP 本が枝）。
         live: 発話を足していく系列。
         n_base: 一覧までのトークン数。
         n_live: 発話まで足したトークン数。
         loaded: 一覧を読んだか。
+        firsts: 一覧の番号の 1 桁目に出る数字。
     """
 
     base: int
@@ -92,6 +94,7 @@ class View:
     n_base: int = 0
     n_live: int = 0
     loaded: bool = False
+    firsts: tuple[int, ...] = ()
 
 
 @dataclass
@@ -145,8 +148,8 @@ def layout(views: int, gen: bool) -> Layout:
     if gen:
         gen_head, nxt = nxt, nxt + 2
     if views == 2:
-        out.append((nxt, nxt + 1, nxt + 1 + 2 * MAX_TOP))
-        nxt += 2 + 2 * MAX_TOP
+        out.append((nxt, nxt + 1, nxt + 1 + MAX_TOP))
+        nxt += 2 + MAX_TOP
     return Layout(tuple(out), gen_head, nxt)
 
 
@@ -186,6 +189,19 @@ def unescape(text: str) -> str:
             out.append(text[i])
         i += 1
     return "".join(out)
+
+
+def first_digits(text: str) -> tuple[int, ...]:
+    """一覧の行の頭にある番号から、1 桁目に出る数字を集める。
+
+    Args:
+        text: 会話の書式つきの、一覧までの先頭部分。
+
+    Returns:
+        1 桁目に出る数字（小さい順、重なりなし）。
+    """
+    found = re.findall(rf"^([0-9])[0-9]{{{DIGITS - 1}}}(?![0-9])", text, re.MULTILINE)
+    return tuple(sorted({int(d) for d in found}))
 
 
 def plan_seqs(
@@ -359,7 +375,7 @@ class Fork:
     def _load_view(self, v: View, text: str) -> int:
         tokens = self._tokenize(text, special=True)
         self._feed(tokens, v.base, 0)
-        v.n_base, v.loaded = len(tokens), True
+        v.n_base, v.loaded, v.firsts = len(tokens), True, first_digits(text)
         return len(tokens)
 
     def _loaded(self) -> list[View]:
@@ -416,47 +432,147 @@ class Fork:
             raise ValueError("締めくくりが空")
         started = time.perf_counter()
         views = self._loaded()
-        for v in views:
-            self._rm(range(v.first, v.first + 2 * top))
-            lc.llama_memory_seq_cp(self._mem, v.live, v.first, -1, -1)
-            self._feed(suffix[:-1], v.first, v.n_live)
-        # 締めくくりの最後のトークンは、一覧ごとの枝に同じ batch で読ませ、番号の 1 桁目の確率をまとめて得る
-        pos = [v.n_live + len(suffix) - 1 for v in views]
-        self._decode_rows([suffix[-1]] * len(views), [v.first for v in views], pos)
-        read_ms = (time.perf_counter() - started) * 1000
-        found = self._search(views, top, [p + 1 for p in pos])
-        out_ms = (time.perf_counter() - started) * 1000 - read_ms
-        for v in views:  # 枝の系列を残さない（文脈を占めて、判定や書き出しが落ちやすくなる）
-            self._rm(range(v.first, v.first + 2 * top))
+        self._drop_branches(views)
+        at_once = self._ask_at_once(views, top, suffix)
+        found, read_at = at_once or self._ask_in_order(views, top, suffix)
+        read_ms, out_ms = (read_at - started) * 1000, (time.perf_counter() - read_at) * 1000
+        self._drop_branches(views)  # 残すと文脈を占めて、判定や書き出しが落ちやすくなる
         parts = [
             ",".join(b.number for b in found[0]),
             ",".join(f"{np.exp(b.logp):.6f}" for b in found[0]),
         ]
         parts += [f"suffix_n={len(suffix)}", f"read_ms={read_ms:.0f}", f"out_ms={out_ms:.0f}"]
+        parts.append(f"at_once={int(at_once is not None)}")
         if len(found) > 1:
             parts.append("alt_ids=" + ",".join(b.number for b in found[1]))
             parts.append("alt_p=" + ",".join(f"{np.exp(b.logp):.6f}" for b in found[1]))
         return "\t".join(parts)
 
-    def _decode_rows(self, tokens: list[int], seqs: list[int], pos: list[int]) -> None:
-        """トークンを 1 つずつ、対応する系列と位置に読ませ、すべての行の出力を残す（行 i の確率は _digit_logps(i)）。"""
+    def _drop_branches(self, views: list[View]) -> None:
+        for v in views:
+            self._rm(range(v.first, v.first + MAX_TOP))
+
+    def _ask_in_order(
+        self, views: list[View], top: int, suffix: list[int]
+    ) -> tuple[list[list[Beam]], float]:
+        """締めくくりを読ませてから、番号を 1 桁目から順に決める。
+
+        Args:
+            views: 読んだ一覧。
+            top: 返す件数。
+            suffix: 途中の文字と締めくくりのトークン。
+
+        Returns:
+            一覧ごとの番号の上位と、締めくくりを読み終えた時刻。
+        """
+        for v in views:
+            lc.llama_memory_seq_cp(self._mem, v.live, v.first, -1, -1)
+            self._feed(suffix[:-1], v.first, v.n_live)
+        # 締めくくりの最後のトークンは、一覧ごとの枝に同じ batch で読ませ、番号の 1 桁目の確率をまとめて得る
+        pos = [v.n_live + len(suffix) - 1 for v in views]
+        self._decode_rows([suffix[-1]] * len(views), [v.first for v in views], pos)
+        logps = [[self._digit_logps(i)] for i in range(len(views))]
+        read_at = time.perf_counter()
+        beams = [[Beam("", 0.0)] for _ in views]
+        seqs = [[v.first] for v in views]
+        return self._search(views, top, beams, seqs, logps, [p + 1 for p in pos]), read_at
+
+    def _ask_at_once(
+        self, views: list[View], top: int, suffix: list[int]
+    ) -> tuple[list[list[Beam]], float] | None:
+        """1 桁目に出る数字ごとに枝を分け、締めくくりと 1 桁目を 1 回の decode で読ませて、2 桁目から探す。
+
+        decode の時間は行の数より回数で決まるので、順に読むより回数の少ないこの形のほうが速い。一覧に無い数字で
+        始まる番号は候補に入らない（返しても、使う側が捨てる番号）。
+
+        Args:
+            views: 読んだ一覧。
+            top: 返す件数。
+            suffix: 途中の文字と締めくくりのトークン。
+
+        Returns:
+            一覧ごとの番号の上位と、締めくくりを読み終えた時刻。1 桁目の数字が枝の本数を超えるなど、この形で読めなければ None。
+        """
+        n = len(suffix) + 1
+        if not all(1 <= len(v.firsts) <= MAX_TOP for v in views):
+            return None
+        if n * sum(len(v.firsts) for v in views) > N_BATCH:
+            return None
+        tokens, rows = [], []
+        at: list[int] = []
+        out: list[bool] = []
+        for v in views:
+            for i, d in enumerate(v.firsts):
+                lc.llama_memory_seq_cp(self._mem, v.live, v.first + i, -1, -1)
+                tokens += [*suffix, int(self._digits[d])]
+                rows += [v.first + i] * n
+                at += range(v.n_live, v.n_live + n)
+                out += [False] * (n - 2) + [i == 0, True]
+        self._decode_rows(tokens, rows, at, out)
+        beams, seqs, logps = [], [], []
+        row = 0
+        for v in views:
+            root = self._digit_logps(row + n - 2)
+            ranked = sorted(((root[d], i, d) for i, d in enumerate(v.firsts)), reverse=True)
+            for _, i, _ in ranked[top:]:
+                self._rm(range(v.first + i, v.first + i + 1))
+            ranked = ranked[:top]
+            beams.append([Beam(str(d), logp) for logp, _, d in ranked])
+            seqs.append([v.first + i for _, i, _ in ranked])
+            logps.append([self._digit_logps(row + (i + 1) * n - 1) for _, i, _ in ranked])
+            row += n * len(v.firsts)
+        read_at = time.perf_counter()
+        pos = [v.n_live + n - 1 for v in views]
+        return self._search(views, top, beams, seqs, logps, pos), read_at
+
+    def _decode_rows(
+        self, tokens: list[int], seqs: list[int], pos: list[int], out: list[bool] | None = None
+    ) -> None:
+        """トークンを 1 つずつ、対応する系列と位置に読ませる（行 i の確率は _digit_logps(i)）。
+
+        Args:
+            tokens: 読ませるトークン。
+            seqs: 行ごとの系列。
+            pos: 行ごとの位置。
+            out: 行ごとに出力を残すか。省くとすべて残す。
+
+        Raises:
+            RuntimeError: 読ませるのに失敗した場合。
+        """
         b = self._batch
         for i, (token, seq, p) in enumerate(zip(tokens, seqs, pos, strict=True)):
             b.token[i] = token
             b.pos[i] = p
             b.n_seq_id[i] = 1
             b.seq_id[i][0] = seq
-            b.logits[i] = True
+            b.logits[i] = out is None or out[i]
         b.n_tokens = len(tokens)
         if lc.llama_decode(self._ctx, b) != 0:
             raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
 
-    def _search(self, views: list[View], top: int, pos: list[int]) -> list[list[Beam]]:
-        """一覧ごとに枝の系列を候補にして、番号の上位をビーム探索で決める（一覧どうしは同じ batch で進める）。"""
-        beams = [[Beam("", 0.0)] for _ in views]
-        seqs = [[v.first] for v in views]  # 候補 i を読ませている系列
-        logps = [[self._digit_logps(i)] for i in range(len(views))]
-        for step in range(DIGITS):
+    def _search(
+        self,
+        views: list[View],
+        top: int,
+        beams: list[list[Beam]],
+        seqs: list[list[int]],
+        logps: list[list[np.ndarray]],
+        pos: list[int],
+    ) -> list[list[Beam]]:
+        """途中まで決めた候補から、番号の残りの桁をビーム探索で決める（一覧どうしは同じ batch で進める）。
+
+        Args:
+            views: 読んだ一覧。
+            top: 残す候補の数。
+            beams: 一覧ごとの、ここまでの候補（桁の数はどの候補も同じ）。
+            seqs: 候補ごとの、読ませている系列。
+            logps: 候補ごとの、次の桁の対数確率。
+            pos: 一覧ごとの、番号の 1 桁目を読ませる位置。
+
+        Returns:
+            一覧ごとの番号の上位。
+        """
+        for step in range(len(beams[0][0].number), DIGITS):
             for k, v in enumerate(views):
                 scored = sorted(
                     (
@@ -468,7 +584,7 @@ class Fork:
                 )[:top]
                 parents = [parent for _, parent, _ in scored]
                 if step < DIGITS - 1:  # 最後の桁は読ませないので、系列を付け替えない
-                    seqs[k] = self._reassign(seqs[k], parents, range(v.first, v.first + top))
+                    seqs[k] = self._reassign(seqs[k], parents, range(v.first, v.first + MAX_TOP))
                 beams[k] = [
                     Beam(beams[k][parent].number + str(d), logp) for logp, parent, d in scored
                 ]

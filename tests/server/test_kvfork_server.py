@@ -84,16 +84,16 @@ def test_limits_match_the_client() -> None:
 @pytest.mark.parametrize(
     ("views", "gen", "seqs", "gen_head", "n_seq"),
     [
-        (1, False, ((0, 1, 7),), None, 25),
-        (1, True, ((0, 1, 7),), 25, 27),
-        (2, False, ((0, 1, 7), (25, 26, 32)), None, 33),
-        (2, True, ((0, 1, 7), (27, 28, 34)), 25, 35),
+        (1, False, ((0, 1, 4),), None, 22),
+        (1, True, ((0, 1, 4),), 22, 24),
+        (2, False, ((0, 1, 4), (22, 23, 26)), None, 27),
+        (2, True, ((0, 1, 4), (24, 25, 28)), 22, 29),
     ],
 )
 def test_sequences_are_packed_in_the_order_of_the_features(
     views: int, gen: bool, seqs: tuple[tuple[int, int, int], ...], gen_head: int | None, n_seq: int
 ) -> None:
-    # 1 本目の一覧（0..7）→ 判定（8..24）→ 書き出し（2 本）→ 2 本目の一覧（8 本）
+    # 1 本目の一覧（0..4）→ 判定（5..21）→ 書き出し（2 本）→ 2 本目の一覧（5 本）
     lay = program.layout(views, gen)
     assert (lay.views, lay.gen_head, lay.n_seq) == (seqs, gen_head, n_seq)
     used = [s for base, _, live in lay.views for s in range(base, live + 1)]
@@ -152,27 +152,19 @@ def test_the_second_list_needs_two_views(monkeypatch: pytest.MonkeyPatch) -> Non
         f.load_alt("一覧")
 
 
-def test_ask_reads_both_views_and_drops_the_branches_afterwards(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    f, ops = bare_fork(monkeypatch, 2, gen=False)
-    for v in f._views:
-        v.loaded, v.n_live = True, 10
+def test_ask_rejects_too_many_answers_and_an_empty_ending(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _ = bare_fork(monkeypatch, 1, gen=False)
     f._tokenize = lambda text, special: list(text)
-    f._feed = lambda toks, seq, pos: ops.append(("feed", seq, pos, len(toks)))
-    f._decode_rows = lambda toks, seqs, pos: ops.append(("rows", seqs, pos))
-    found = [[program.Beam("0001", math.log(0.5))], [program.Beam("0002", math.log(0.25))]]
-    f._search = lambda views, top, pos: found
-    reply = f.ask(1, "ab", "c")
-    answer = parse_answer(reply.split("\t"))
-    assert (answer.ids, answer.probs) == (("0001",), (0.5,))
-    assert (answer.alt_ids, answer.alt_probs) == (("0002",), (0.25,))
-    assert ("cp", 7, 1) in ops and ("cp", 32, 26) in ops  # 発話の系列から枝分かれ
-    assert ("rows", [1, 26], [12, 12]) in ops  # 最後のトークンは 2 本を同じ batch で
-    after = ops[ops.index(("rows", [1, 26], [12, 12])) + 1 :]
-    assert after == [("rm", 1), ("rm", 2), ("rm", 26), ("rm", 27)]  # 読み終えた枝を捨てる
     with pytest.raises(ValueError, match="件数"):
         f.ask(MAX_TOP + 1, "a", "b")
+    with pytest.raises(ValueError, match="空"):
+        f.ask(1, "", "")
+
+
+def test_first_digits_come_from_the_numbers_at_the_head_of_the_lines() -> None:
+    text = "指示 2026 年\n12345 番地\n0000 住所\n0001 料金\n1699 解約\n9999 （まだ）\n# 発話\n「"
+    assert program.first_digits(text) == (0, 1, 9)
+    assert program.first_digits("番号の無い文") == ()
 
 
 EOG = 999
@@ -196,7 +188,7 @@ def test_writing_goes_in_steps_and_carries_its_state_between_commands(
     # 3 バイトの字が 3 トークンに分かれる
     pieces = [b"a"] * 40 + [bytes([b]) for b in "あ".encode()]
     f, ops = writer(monkeypatch, pieces)
-    head, gen = 25, 26  # --views 1 --gen の書き出しの系列
+    head, gen = 22, 23  # --views 1 --gen の書き出しの系列
     state, text, n = f.start(100, "頭", "続き").split("\t")
     assert (state, json.loads(text), n) == ("more", "a" * program.STEP, f"n={program.STEP}")
     assert ("feed", head, 0, 1) in ops and ("feed", gen, 1, 2) in ops  # 頭と続き
@@ -215,11 +207,11 @@ def test_the_same_head_is_not_read_again_and_the_limit_stops_writing(
     f.start(100, "頭", "続き")
     ops.clear()
     state, text, n = f.start(5, "頭", "別の続き").split("\t")
-    assert not [o for o in ops if o[:2] == ("feed", 25)]  # 同じ頭は読み直さない
-    assert ("cp", 25, 26) in ops
+    assert not [o for o in ops if o[:2] == ("feed", 22)]  # 同じ頭は読み直さない
+    assert ("cp", 22, 23) in ops
     assert (state, len(json.loads(text)), n) == ("limit", 5, "n=5")
     f.start(5, "別の頭", "続き")
-    assert ("feed", 25, 0, 3) in ops  # 頭が変われば読み直す
+    assert ("feed", 22, 0, 3) in ops  # 頭が変われば読み直す
     with pytest.raises(ValueError, match="上限は 1 以上"):
         f.start(0, "頭", "続き")
 
@@ -257,50 +249,114 @@ def _logps(text: str) -> Any:
     return np.log(w / w.sum())
 
 
-@pytest.mark.parametrize(("views", "top"), [(1, 3), (2, 3), (1, 2), (1, 1)])
-def test_search_matches_a_plain_beam_search_and_reads_each_beam_from_its_own_sequence(
-    monkeypatch: pytest.MonkeyPatch, views: int, top: int
-) -> None:
+def plain_beam(text: str, top: int, firsts: tuple[int, ...]) -> list[tuple[str, float]]:
+    """系列を使わない素直なビーム探索（text は締めくくりまで読ませた中身、firsts は 1 桁目に使う数字）。"""
+    beams = [("", 0.0)]
+    for step in range(program.DIGITS):
+        lps = [_logps(text + n) for n, _ in beams]
+        digits = firsts if step == 0 else range(10)
+        scored = sorted(
+            ((lp + lps[i][d], i, d) for i, (_, lp) in enumerate(beams) for d in digits),
+            reverse=True,
+        )[:top]
+        beams = [(beams[i][0] + str(d), lp) for lp, i, d in scored]
+    return beams
+
+
+def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[int, str], list[int]]:
+    """系列に読ませた文字を持つだけの Fork（KV の代わり）と、decode ごとの行の数。"""
     f, _ = bare_fork(monkeypatch, views, gen=False)
-    kv: dict[int, str] = {}  # 系列 → 読ませた中身（KV の代わり）
-    counts = {"cp": 0, "rm": 0}
+    kv: dict[int, str] = {}
+    calls: list[int] = []
+    rows: list[str | None] = []
 
     def cp(_m: object, a: int, b: int, _c: int, _d: int) -> None:
-        counts["cp"] += 1
+        assert b not in kv, "中身の残る系列に写した"
         kv[b] = kv[a]
 
-    def rm(_m: object, s: int, _a: int, _b: int) -> None:
-        counts["rm"] += 1
-        kv.pop(s, None)
+    def decode(
+        tokens: list[int], seqs: list[int], pos: list[int], out: list[bool] | None = None
+    ) -> None:
+        calls.append(len(tokens))
+        rows.clear()
+        for i, (token, seq, p) in enumerate(zip(tokens, seqs, pos, strict=True)):
+            assert p == len(kv[seq]), "位置が系列の続きになっていない"
+            kv[seq] += chr(token)
+            rows.append(kv[seq] if out is None or out[i] else None)
+
+    def digit_logps(row: int) -> Any:
+        text = rows[row]
+        assert text is not None, "出力を残していない行を読んだ"
+        return _logps(text)
 
     monkeypatch.setattr(program.lc, "llama_memory_seq_cp", cp, raising=False)
-    monkeypatch.setattr(program.lc, "llama_memory_seq_rm", rm, raising=False)
-    f._digits = np.arange(10)  # 数字 d のトークンを d にする
-    vs = f._views[:views]
-    rows = [f"v{k}:" for k in range(views)]  # 締めくくりを読んだ直後の各一覧の出力
-    for k, v in enumerate(vs):
-        kv[v.first] = rows[k]
+    monkeypatch.setattr(
+        program.lc, "llama_memory_seq_rm", lambda _m, s, _a, _b: kv.pop(s, None), raising=False
+    )
+    f._digits = np.array([ord(str(d)) for d in range(10)])
+    f._tokenize = lambda text, special: [ord(c) for c in text]
+    f._decode_rows = decode
+    f._feed = lambda toks, seq, pos: decode(toks, [seq] * len(toks), [*range(pos, pos + len(toks))])
+    f._digit_logps = digit_logps
+    for k, v in enumerate(f._views):
+        kv[v.base] = kv[v.live] = f"一覧{k}と発話"
+        v.loaded, v.n_live = True, len(kv[v.live])
+    return f, kv, calls
 
-    def decode_rows(tokens: list[int], seqs: list[int], pos: list[int]) -> None:
-        for token, seq in zip(tokens, seqs, strict=True):
-            kv[seq] += str(token)
-        rows[:] = [kv[seq] for seq in seqs]
 
-    f._decode_rows = decode_rows
-    f._digit_logps = lambda row: _logps(rows[row])
-    found = f._search(vs, top, [10] * views)
+SUFFIX = "途中。"  # 途中の文字「途中」と締めくくり「。」
 
-    for k, v in enumerate(vs):  # 素直なビーム探索（系列を使わない）と同じ答え
-        beams = [("", 0.0)]
-        for _ in range(program.DIGITS):
-            lps = [_logps(f"v{k}:" + n) for n, _ in beams]
-            scored = sorted(
-                ((lp + lps[i][d], i, d) for i, (_, lp) in enumerate(beams) for d in range(10)),
-                reverse=True,
-            )[:top]
-            beams = [(beams[i][0] + str(d), lp) for lp, i, d in scored]
-        assert [(b.number, b.logp) for b in found[k]] == beams
-        used = {s for s in kv if v.first <= s < v.first + 2 * top}
-        assert used <= set(range(v.first, v.first + top))  # 枝は先頭の top 本だけを使う
-    # 写しは 1 桁ごとに多くて top - 1 回（前は 1 桁ごとに 2*top 回）
-    assert counts["cp"] <= (program.DIGITS - 1) * (top - 1) * views
+
+@pytest.mark.parametrize(
+    ("views", "top", "firsts", "at_once"),
+    [
+        (1, 3, (0, 1, 9), True),
+        (2, 3, (0, 1, 9), True),
+        (1, 2, (0, 1, 9), True),  # 枝より少ない件数
+        (1, 1, (0, 1, 9), True),
+        (1, 3, (0, 9), True),  # 1 桁目が 2 通りだけ
+        (1, 3, (0, 1, 2, 9), False),  # 枝の本数を超えたら、順に読む
+        (1, 3, (), False),  # 番号が見つからないときも、順に読む
+    ],
+)
+def test_ask_matches_a_plain_beam_search(
+    monkeypatch: pytest.MonkeyPatch,
+    views: int,
+    top: int,
+    firsts: tuple[int, ...],
+    at_once: bool,
+) -> None:
+    f, kv, calls = text_fork(monkeypatch, views)
+    for v in f._views:
+        v.firsts = firsts
+    before = dict(kv)
+    reply = f.ask(top, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    answer = parse_answer(reply)
+    assert f"at_once={int(at_once)}" in reply
+    got = [(answer.ids, answer.probs), (answer.alt_ids, answer.alt_probs)][:views]
+    for (ids, probs), v in zip(got, f._views, strict=True):
+        want = plain_beam(before[v.live] + SUFFIX, top, firsts if at_once else tuple(range(10)))
+        assert list(ids) == [n for n, _ in want]
+        assert probs == pytest.approx([math.exp(lp) for _, lp in want], abs=1e-6)
+    assert kv == before  # 枝を残さず、一覧と発話の系列は変えない
+    if at_once:  # 締めくくりと 1 桁目で 1 回、2・3 桁目で 1 回ずつ
+        assert len(calls) == 3
+        assert calls[0] == (len(SUFFIX) + 1) * len(firsts) * views
+
+
+def test_a_long_ending_that_does_not_fit_one_batch_is_read_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, _, _ = text_fork(monkeypatch, 1)
+    f._views[0].firsts = (0, 1, 9)
+    assert "at_once=1" in f.ask(3, "あ" * (program.N_BATCH // 3 - 2), "。")
+    assert "at_once=0" in f.ask(3, "あ" * (program.N_BATCH // 3 - 1), "。")
+
+
+def test_loading_a_list_remembers_its_first_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _ = bare_fork(monkeypatch, 1, gen=False)
+    monkeypatch.setattr(program.lc, "llama_memory_clear", lambda _m, _d: None, raising=False)
+    f._tokenize = lambda text, special: list(text)
+    f._feed = lambda toks, seq, pos: None
+    f.load("一覧\n0000 住所\n9999 （まだ）\n")
+    assert f._views[0].firsts == (0, 9)
