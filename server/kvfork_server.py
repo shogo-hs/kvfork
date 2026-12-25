@@ -5,8 +5,8 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 - 先読み: 一覧（候補に 4 桁の番号を振ったもの）までの先頭部分を一覧の系列に読ませ、発話はそのコピー（発話の系列）に
   足し続け、候補を読むときだけ別の系列に枝分かれさせて、読み終えたら捨てる。番号は書き出させず、桁ごとの確率を
   ビーム探索で読む。--views 2 のときは、並びを変えた 2 本目の一覧も持ち、2 本を同じ batch で読む。
-- 判定: 指示と発話の文字を判定の系列に読ませ、候補ごとに枝分かれさせて末尾だけを読ませ、次のトークンが「はい」で
-  ある確率を読む。終わったら捨てる。
+- 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
+  トークンが「はい」である確率を読む。終わったら捨てる。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
   系列）に続きを読ませて、貪欲法で文章を作る。1 命令で作るのは STEP トークンまでで、続きは次の命令で作る（書き出しの
   系列を命令の間で持ち越す）。1 命令で長く GPU を占めると、先読みと判定が待たされるため。
@@ -16,10 +16,12 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 
 系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
 
-    1 本目の一覧    0..4      0 が一覧まで、1..3 が番号の枝、4 が発話
-    判定            5..21     5 が判定の頭、6..21 が候補（MAX_JUDGE 本）
-    書き出し        +2 本     頭と続き（--gen のときだけ）
-    2 本目の一覧    +5 本     1 本目と同じ並び（--views 2 のときだけ）
+    一覧            2 本ずつ  一覧までと、発話（--views 2 なら 4 本）
+    書き出し        2 本      頭と続き（--gen のときだけ）
+    作業場所        5 本      番号の枝（一覧ごとに MAX_TOP 本）と、判定の頭と候補が、順番に使う（--views 2 なら 6 本）
+
+命令は 1 つずつ実行し、番号の枝も判定も命令の終わりに捨てるので、同じ系列を使い回せる。状態を持つ層のあるモデルでは、
+系列を 1 本確保するごとにメモリを使う。
 
 標準入力の 1 行 = 1 命令（本文の改行は \n、バックスラッシュは \\ と書く）。命令ごとに標準出力へ 1 行返す
 （「OK タブ 本文 タブ ms=<時間>」か「ERR タブ <理由>」）。起動してモデルを読み終えたら READY を出す。
@@ -35,7 +37,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
                         解釈する）を読ませて、4 桁の番号の上位 <件数> 個（1〜MAX_TOP）と確率を返す。
                         タブが無ければ <文> 全体を締めくくりとして読む。返事は「番号,… タブ 確率,… タブ 内訳…」
     J <頭>タブ<候補 1>タブ<候補 2>...
-                        判定: <頭> を判定の系列に読ませ、候補ごとに枝分かれさせて <候補> をまとめて読ませ、
+                        判定: <頭> を読ませ、候補ごとに枝分かれさせて <候補> を何件かずつまとめて読ませ、
                         次のトークンが「はい」である確率を「はい」と「いいえ」の 2 つの中で比べて返す
                         （候補は 1〜MAX_JUDGE 件。どれも特殊トークンを解釈する）
     S <上限>タブ<頭>タブ<続き>
@@ -67,9 +69,8 @@ import numpy as np
 
 N_BATCH = 2048
 MAX_TOP = 3  # Q で返す番号の件数の上限（番号の枝の系列もこの本数）
-LIVE = MAX_TOP + 1  # 1 本目の一覧の発話の系列。0 が一覧まで、1..MAX_TOP が番号の枝
-JUDGE = LIVE + 1  # 判定の頭。JUDGE+1..JUDGE+MAX_JUDGE が判定の候補
-MAX_JUDGE = 16  # 1 命令で判定する候補の上限（系列ごとに状態を持つ層があると、系列を増やすほどメモリが増える）
+MAX_JUDGE = 16  # 1 命令で判定する候補の上限
+JUDGE_AT_ONCE = 4  # まとめて読む判定の候補の数（増やすと、系列が増えてメモリを使う）
 DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
 AT_ONCE_ROWS = 100  # Q をまとめて読むときの、一覧 1 本の行の上限（27B で測ると、このあたりから順に読むほうが速い）
@@ -117,20 +118,23 @@ class Layout:
     """機能ごとの系列の番号。
 
     Attributes:
-        views: 一覧ごとの (一覧の系列, 番号の枝の先頭, 発話の系列)。1 本目は常に (0, 1, LIVE)。
+        views: 一覧ごとの (一覧の系列, 番号の枝の先頭, 発話の系列)。枝は work の中。
         gen_head: 書き出しの頭の系列（続きはその次）。--gen でなければ None。
+        work: 番号の枝と判定が、順番に使う系列。
         n_seq: 使う系列の数（文脈に確保する系列の数）。
     """
 
     views: tuple[tuple[int, int, int], ...]
     gen_head: int | None
+    work: range
     n_seq: int
 
 
 def layout(views: int, gen: bool) -> Layout:
-    """系列の番号を、1 本目の一覧 → 判定 → 書き出し → 2 本目の一覧の順に詰めて決める。
+    """系列の番号を、一覧と発話 → 書き出し → 作業場所の順に詰めて決める。
 
-    1 本目の一覧と判定は常に持つ。書き出しと 2 本目の一覧は、使うときだけ足す（系列ごとにメモリを使うため）。
+    書き出しと 2 本目の一覧は、使うときだけ足す（系列ごとにメモリを使うため）。作業場所は、番号の枝と判定の
+    多いほうが入る本数にする。
 
     Args:
         views: 一覧の本数（1 か 2）。
@@ -144,15 +148,11 @@ def layout(views: int, gen: bool) -> Layout:
     """
     if views not in (1, 2):
         raise ValueError("一覧は 1 本か 2 本")
-    out = [(0, 1, LIVE)]
-    nxt = JUDGE + 1 + MAX_JUDGE
-    gen_head = None
-    if gen:
-        gen_head, nxt = nxt, nxt + 2
-    if views == 2:
-        out.append((nxt, nxt + 1, nxt + 1 + MAX_TOP))
-        nxt += 2 + MAX_TOP
-    return Layout(tuple(out), gen_head, nxt)
+    gen_head = 2 * views if gen else None
+    start = 2 * views + (2 if gen else 0)
+    work = range(start, start + max(views * MAX_TOP, 1 + JUDGE_AT_ONCE))
+    lists = tuple((2 * k, start + k * MAX_TOP, 2 * k + 1) for k in range(views))
+    return Layout(lists, gen_head, work, work.stop)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -285,6 +285,7 @@ class Fork:
         """系列の割り当てと、命令の間で持ち越す状態を用意する（モデルに触れない）。"""
         self._views = [View(*v) for v in lay.views]
         self._gen_head = lay.gen_head
+        self._work = lay.work
         self._head = ""  # 書き出しの頭の系列に読ませた頭
         self._n_head = 0
         # 書き出しの途中（位置・次のトークン・作った数・上限）
@@ -331,7 +332,7 @@ class Fork:
         logps: np.ndarray = logits[self._digits] - top - np.log(np.exp(logits - top).sum())
         return logps
 
-    def _rm(self, seqs: range) -> None:
+    def _rm(self, seqs: Iterable[int]) -> None:
         for seq in seqs:
             lc.llama_memory_seq_rm(self._mem, seq, -1, -1)
 
@@ -369,7 +370,7 @@ class Fork:
         if not self._views[0].loaded:
             raise ValueError("先に P で 1 本目の一覧を読ませてください")
         v = self._views[1]
-        self._rm(range(v.base, v.live + 1))
+        self._rm((v.base, v.live))
         n = self._load_view(v, text)
         self._reset_view(v)
         return f"n={n}\ttotal={v.n_live}"
@@ -428,7 +429,7 @@ class Fork:
             ValueError: 件数が範囲外か、読ませる文字が空の場合。
         """
         if not 1 <= top <= MAX_TOP:
-            raise ValueError(f"件数は 1〜{MAX_TOP}")  # 超えると発話の系列を壊す
+            raise ValueError(f"件数は 1〜{MAX_TOP}")  # 枝の系列は一覧ごとに MAX_TOP 本
         suffix = self._tokenize(plain, special=False) + self._tokenize(tail, special=True)
         if not suffix:
             raise ValueError("締めくくりが空")
@@ -651,43 +652,40 @@ class Fork:
         started = time.perf_counter()
         try:
             probs, n_head = self._judge(head, cands)
-        finally:  # 失敗しても判定用の系列を残さない（残すと文脈を占めて、先読みも落ちやすくなる）
-            self._rm(range(JUDGE, JUDGE + 1 + MAX_JUDGE))
+        finally:  # 失敗しても判定の系列を残さない（残すと、同じ系列を使う先読みの枝を作れない）
+            self._rm(self._work)
         ms = (time.perf_counter() - started) * 1000
         return ",".join(f"{p:.6f}" for p in probs) + f"\thead_n={n_head}\tread_ms={ms:.0f}"
 
     def _judge(self, head: str, cands: list[str]) -> tuple[list[float], int]:
-        self._rm(range(JUDGE, JUDGE + 1 + MAX_JUDGE))
+        head_seq, room = self._work[0], self._work[1 : 1 + JUDGE_AT_ONCE]
         head_tokens = self._tokenize(head, special=True)
-        self._feed(head_tokens, JUDGE, 0)
+        self._feed(head_tokens, head_seq, 0)
+        n_head = len(head_tokens)
         tails = [self._tokenize(c, special=True) for c in cands]
         probs: list[float] = []
-        i = 0
-        while i < len(tails):  # 候補の続きを、バッチに入る分ずつまとめて読ませる
-            b, n, rows, j = self._batch, 0, [], i
-            while j < len(tails) and n + len(tails[j]) <= N_BATCH:
-                seq = JUDGE + 1 + j
-                lc.llama_memory_seq_cp(self._mem, JUDGE, seq, -1, -1)
-                for k, token in enumerate(tails[j]):
-                    b.token[n] = token
-                    b.pos[n] = len(head_tokens) + k
-                    b.n_seq_id[n] = 1
-                    b.seq_id[n][0] = seq
-                    b.logits[n] = k == len(tails[j]) - 1
-                    n += 1
-                rows.append(n - 1)
-                j += 1
-            if j == i:
+        while len(probs) < len(tails):  # 候補の続きを、系列とバッチに入る分ずつまとめて読ませる
+            self._rm(room)
+            tokens: list[int] = []
+            seqs: list[int] = []
+            pos: list[int] = []
+            out: list[bool] = []
+            for seq, tail in zip(room, tails[len(probs) :], strict=False):
+                if len(tokens) + len(tail) > N_BATCH:
+                    break
+                lc.llama_memory_seq_cp(self._mem, head_seq, seq, -1, -1)
+                tokens += tail
+                seqs += [seq] * len(tail)
+                pos += range(n_head, n_head + len(tail))
+                out += [False] * (len(tail) - 1) + [True]
+            if not tokens:
                 raise ValueError("候補が長すぎます")
-            b.n_tokens = n
-            if lc.llama_decode(self._ctx, b) != 0:
-                raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
-            for row in rows:
+            self._decode_rows(tokens, seqs, pos, out)
+            for row in (i for i, last in enumerate(out) if last):
                 logits = self._logits(row)
                 diff = float(logits[self._no]) - float(logits[self._yes])
                 probs.append(1.0 / (1.0 + float(np.exp(diff))))
-            i = j
-        return probs, len(head_tokens)
+        return probs, n_head
 
     def _gen_seqs(self) -> tuple[int, int]:
         """書き出しの頭と続きの系列。
