@@ -415,7 +415,7 @@ def test_a_long_ending_is_read_in_order(monkeypatch: pytest.MonkeyPatch) -> None
     f._views[0].firsts = (0, 1, 9)
     fits = program.AT_ONCE_ROWS // 3 - 1  # 締めくくりの後ろに番号の 1 桁目が付く
     assert "at_once=1" in f.ask(3, "あ" * (fits - 1), "。")
-    assert calls[0] == program.AT_ONCE_ROWS
+    assert calls[0] == program.AT_ONCE_ROWS // 3 * 3
     assert "at_once=0" in f.ask(3, "あ" * fits, "。")
     assert 2 * program.AT_ONCE_ROWS <= program.N_BATCH  # 一覧 2 本でも 1 つの batch に入る
 
