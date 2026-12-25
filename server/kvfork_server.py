@@ -658,7 +658,7 @@ class Fork:
         return ",".join(f"{p:.6f}" for p in probs) + f"\thead_n={n_head}\tread_ms={ms:.0f}"
 
     def _judge(self, head: str, cands: list[str]) -> tuple[list[float], int]:
-        head_seq, room = self._work[0], self._work[1:]
+        head_seq, room = self._work[0], self._work[1 : 1 + JUDGE_AT_ONCE]
         head_tokens = self._tokenize(head, special=True)
         self._feed(head_tokens, head_seq, 0)
         n_head = len(head_tokens)

@@ -395,9 +395,11 @@ def test_a_failed_ask_leaves_no_branches(monkeypatch: pytest.MonkeyPatch) -> Non
     assert kv == before
 
 
-def judge_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[int, str], list[int]]:
+def judge_fork(
+    monkeypatch: pytest.MonkeyPatch, views: int = 1
+) -> tuple[Any, dict[int, str], list[int]]:
     """候補ごとの「はい」の確率が、読ませた文字だけで決まる Fork。"""
-    f, kv, calls = text_fork(monkeypatch, 1)
+    f, kv, calls = text_fork(monkeypatch, views)
     f._yes, f._no = 1, 0
     f._logits = lambda row: [0.0, _yes_logit(f._digit_logps(row))]
     feed = f._feed
@@ -415,15 +417,26 @@ def _yes_logit(logps: Any) -> float:
     return float(logps[1])
 
 
-def test_judge_reads_the_candidates_a_few_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    f, kv, calls = judge_fork(monkeypatch)
-    before = dict(kv)
+@pytest.mark.parametrize("views", [1, 2])
+def test_judge_reads_the_candidates_a_few_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, views: int
+) -> None:
+    f, kv, calls = judge_fork(monkeypatch, views)
+    before, decode, at_once = dict(kv), f._decode_rows, []
+
+    def count(tokens: Any, seqs: Any, pos: Any, out: Any) -> None:
+        at_once.append(len(set(seqs)))
+        decode(tokens, seqs, pos, out)
+
+    f._decode_rows = count
     cands = [f"候補{i}" + "長" * (i % 3) for i in range(MAX_JUDGE)]
     probs = [float(p) for p in f.judge("頭", cands).split("\t")[0].split(",")]
     want = [1 / (1 + math.exp(-_yes_logit(_logps("頭" + c)))) for c in cands]
     assert probs == pytest.approx(
         want, abs=1e-6
     )  # 分けて読んでも、頭とその候補だけで決まり、順も同じ
+    # 一覧の本数で作業場所の広さが違っても、いつも同じ数ずつ読む
+    assert at_once[-4:] == [program.JUDGE_AT_ONCE] * (MAX_JUDGE // program.JUDGE_AT_ONCE)
     assert len(calls) == 1 + MAX_JUDGE // program.JUDGE_AT_ONCE  # 頭で 1 回、候補は何件かずつ
     assert kv == before  # 判定の系列を残さず、一覧と発話は変えない
 
