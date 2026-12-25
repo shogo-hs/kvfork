@@ -82,25 +82,27 @@ def test_limits_match_the_client() -> None:
 
 
 @pytest.mark.parametrize(
-    ("views", "gen", "seqs", "gen_head", "n_seq"),
+    ("views", "gen", "seqs", "gen_head", "work"),
     [
-        (1, False, ((0, 1, 4),), None, 22),
-        (1, True, ((0, 1, 4),), 22, 24),
-        (2, False, ((0, 1, 4), (22, 23, 26)), None, 27),
-        (2, True, ((0, 1, 4), (24, 25, 28)), 22, 29),
+        (1, False, ((0, 2, 1),), None, range(2, 7)),
+        (1, True, ((0, 4, 1),), 2, range(4, 9)),
+        (2, False, ((0, 4, 1), (2, 7, 3)), None, range(4, 10)),
+        (2, True, ((0, 6, 1), (2, 9, 3)), 4, range(6, 12)),
     ],
 )
-def test_sequences_are_packed_in_the_order_of_the_features(
-    views: int, gen: bool, seqs: tuple[tuple[int, int, int], ...], gen_head: int | None, n_seq: int
+def test_sequences_are_packed_and_the_branches_share_the_work_area(
+    views: int, gen: bool, seqs: tuple[tuple[int, int, int], ...], gen_head: int | None, work: range
 ) -> None:
-    # 1 本目の一覧（0..4）→ 判定（5..21）→ 書き出し（2 本）→ 2 本目の一覧（5 本）
     lay = program.layout(views, gen)
-    assert (lay.views, lay.gen_head, lay.n_seq) == (seqs, gen_head, n_seq)
-    used = [s for base, _, live in lay.views for s in range(base, live + 1)]
-    used += list(range(program.JUDGE, program.JUDGE + 1 + program.MAX_JUDGE))
+    assert (lay.views, lay.gen_head, lay.work) == (seqs, gen_head, work)
+    kept = [s for base, _, live in lay.views for s in (base, live)]
     if lay.gen_head is not None:
-        used += [lay.gen_head, lay.gen_head + 1]
-    assert sorted(used) == list(range(lay.n_seq))  # 重ならず、隙間も無い
+        kept += [lay.gen_head, lay.gen_head + 1]
+    assert sorted([*kept, *lay.work]) == list(range(lay.n_seq))  # 重ならず、隙間も無い
+    branches = [s for _, first, _ in lay.views for s in range(first, first + program.MAX_TOP)]
+    assert len(set(branches)) == len(branches)  # 2 本の一覧の枝は同時に使うので、重ねない
+    assert set(branches) <= set(lay.work)  # 残す系列を枝で上書きしない
+    assert len(lay.work) > program.JUDGE_AT_ONCE  # 判定の頭と候補が入る
 
 
 def test_layout_rejects_three_views() -> None:
@@ -188,7 +190,7 @@ def test_writing_goes_in_steps_and_carries_its_state_between_commands(
     # 3 バイトの字が 3 トークンに分かれる
     pieces = [b"a"] * 40 + [bytes([b]) for b in "あ".encode()]
     f, ops = writer(monkeypatch, pieces)
-    head, gen = 22, 23  # --views 1 --gen の書き出しの系列
+    head, gen = 2, 3  # --views 1 --gen の書き出しの系列
     state, text, n = f.start(100, "頭", "続き").split("\t")
     assert (state, json.loads(text), n) == ("more", "a" * program.STEP, f"n={program.STEP}")
     assert ("feed", head, 0, 1) in ops and ("feed", gen, 1, 2) in ops  # 頭と続き
@@ -207,11 +209,11 @@ def test_the_same_head_is_not_read_again_and_the_limit_stops_writing(
     f.start(100, "頭", "続き")
     ops.clear()
     state, text, n = f.start(5, "頭", "別の続き").split("\t")
-    assert not [o for o in ops if o[:2] == ("feed", 22)]  # 同じ頭は読み直さない
-    assert ("cp", 22, 23) in ops
+    assert not [o for o in ops if o[:2] == ("feed", 2)]  # 同じ頭は読み直さない
+    assert ("cp", 2, 3) in ops
     assert (state, len(json.loads(text)), n) == ("limit", 5, "n=5")
     f.start(5, "別の頭", "続き")
-    assert ("feed", 22, 0, 3) in ops  # 頭が変われば読み直す
+    assert ("feed", 2, 0, 3) in ops  # 頭が変われば読み直す
     with pytest.raises(ValueError, match="上限は 1 以上"):
         f.start(0, "頭", "続き")
 
@@ -391,6 +393,78 @@ def test_a_failed_ask_leaves_no_branches(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(RuntimeError, match="足りない"):
         f.ask(3, SUFFIX[:-1], SUFFIX[-1])
     assert kv == before
+
+
+def judge_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[int, str], list[int]]:
+    """候補ごとの「はい」の確率が、読ませた文字だけで決まる Fork。"""
+    f, kv, calls = text_fork(monkeypatch, 1)
+    f._yes, f._no = 1, 0
+    f._logits = lambda row: [0.0, _yes_logit(f._digit_logps(row))]
+    feed = f._feed
+
+    def fresh_feed(toks: list[int], seq: int, pos: int) -> None:
+        assert seq not in kv, "中身の残る系列に頭を読ませた"
+        kv[seq] = ""
+        feed(toks, seq, pos)
+
+    f._feed = fresh_feed
+    return f, kv, calls
+
+
+def _yes_logit(logps: Any) -> float:
+    return float(logps[1])
+
+
+def test_judge_reads_the_candidates_a_few_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, calls = judge_fork(monkeypatch)
+    before = dict(kv)
+    cands = [f"候補{i}" + "長" * (i % 3) for i in range(MAX_JUDGE)]
+    probs = [float(p) for p in f.judge("頭", cands).split("\t")[0].split(",")]
+    want = [1 / (1 + math.exp(-_yes_logit(_logps("頭" + c)))) for c in cands]
+    assert probs == pytest.approx(
+        want, abs=1e-6
+    )  # 分けて読んでも、頭とその候補だけで決まり、順も同じ
+    assert len(calls) == 1 + MAX_JUDGE // program.JUDGE_AT_ONCE  # 頭で 1 回、候補は何件かずつ
+    assert kv == before  # 判定の系列を残さず、一覧と発話は変えない
+
+
+def test_judge_splits_what_does_not_fit_in_a_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, calls = judge_fork(monkeypatch)
+    before = dict(kv)
+    monkeypatch.setattr(program, "N_BATCH", 5)
+    assert len(f.judge("頭", ["あい", "うえお", "か"]).split("\t")[0].split(",")) == 3
+    assert calls == [1, 5, 1]  # ちょうど入る分まで読み、残りは次に回す
+    with pytest.raises(ValueError, match="長すぎます"):
+        f.judge("頭", ["あ", "い" * 6])
+    assert kv == before  # 失敗しても残さない
+
+
+def test_a_failed_judge_leaves_the_work_area_for_the_next_ask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, calls = judge_fork(monkeypatch)
+    before, decode = dict(kv), f._decode_rows
+
+    def full(*args: Any) -> None:
+        if len(calls) == 2:
+            raise RuntimeError("文脈が足りない")
+        decode(*args)
+
+    f._decode_rows = full
+    with pytest.raises(RuntimeError, match="足りない"):
+        f.judge("頭", [f"候補{i}" for i in range(6)])
+    assert kv == before
+    f._decode_rows, f._views[0].firsts = decode, (0, 1, 9)
+    want = plain_beam(before[f._views[0].live] + SUFFIX, 3, (0, 1, 9))
+    answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    assert list(answer.ids) == [n for n, _ in want]
+
+
+def test_judge_rejects_no_candidates_and_too_many(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _, _ = judge_fork(monkeypatch)
+    for cands in ([], ["候補"] * (MAX_JUDGE + 1), ["候補", ""]):
+        with pytest.raises(ValueError, match="1〜16 件"):
+            f.judge("頭", cands)
 
 
 def test_decode_rows_fills_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
