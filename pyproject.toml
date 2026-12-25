@@ -1,6 +1,6 @@
 [project]
 name = "kvfork"
-version = "0.1.2"
+version = "0.1.3"
 description = "長い候補の一覧を KV キャッシュに持ち続け、話している途中の文字から候補の確率を読む llama.cpp のプログラムとクライアント"
 requires-python = ">=3.14"
 dependencies = []
