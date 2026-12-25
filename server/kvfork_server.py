@@ -24,7 +24,8 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 標準入力の 1 行 = 1 命令（本文の改行は \n、バックスラッシュは \\ と書く）。命令ごとに標準出力へ 1 行返す
 （「OK タブ 本文 タブ ms=<時間>」か「ERR タブ <理由>」）。起動してモデルを読み終えたら READY を出す。
     P <文>              全部を空にして <文> を 1 本目の一覧の系列に読む（特殊トークンを解釈する。会話の書式つきの、
-                        一覧までの先頭部分）。2 本目の一覧と書き出しの系列も消える
+                        一覧までの先頭部分）。2 本目の一覧と書き出しの系列も消える。Q が答える番号は、
+                        予約番号（9999 など）も含めて、どれも行の頭に書く
     P1 <文>             2 本目の一覧（1 本目の並びを変えたもの）を 2 本目の系列に読む（--views 2 のときだけ。P のあとに送る）。
                         読んだあとは R・A が両方の一覧に効き、Q は 2 本目の上位を alt_ids・alt_p に足して返す
     R                   発話を空にする（発話の系列を一覧の系列から作り直す）
@@ -71,6 +72,7 @@ JUDGE = LIVE + 1  # 判定の頭。JUDGE+1..JUDGE+MAX_JUDGE が判定の候補
 MAX_JUDGE = 16  # 1 命令で判定する候補の上限（系列ごとに状態を持つ層があると、系列を増やすほどメモリが増える）
 DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
+AT_ONCE_ROWS = 120  # Q をまとめて読むときの、一覧 1 本の行の上限（超えると、順に読むより遅くなる）
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
 
 
@@ -433,10 +435,17 @@ class Fork:
         started = time.perf_counter()
         views = self._loaded()
         self._drop_branches(views)
-        at_once = self._ask_at_once(views, top, suffix)
-        found, read_at = at_once or self._ask_in_order(views, top, suffix)
-        read_ms, out_ms = (read_at - started) * 1000, (time.perf_counter() - read_at) * 1000
-        self._drop_branches(views)  # 残すと文脈を占めて、判定や書き出しが落ちやすくなる
+        try:
+            try:
+                at_once = self._ask_at_once(views, top, suffix)
+            except RuntimeError:  # 締めくくりを枝の数だけ読むので、文脈の残りが少ないと先に落ちる
+                at_once = None
+            if at_once is None:
+                self._drop_branches(views)
+            found, read_at = at_once or self._ask_in_order(views, top, suffix)
+            read_ms, out_ms = (read_at - started) * 1000, (time.perf_counter() - read_at) * 1000
+        finally:  # 失敗しても枝を残さない（残すと文脈を占めて、次の発話や判定まで落ちる）
+            self._drop_branches(views)
         parts = [
             ",".join(b.number for b in found[0]),
             ",".join(f"{np.exp(b.logp):.6f}" for b in found[0]),
@@ -482,7 +491,7 @@ class Fork:
     ) -> tuple[list[list[Beam]], float] | None:
         """1 桁目に出る数字ごとに枝を分け、締めくくりと 1 桁目を 1 回の decode で読ませて、2 桁目から探す。
 
-        decode の時間は行の数より回数で決まるので、順に読むより回数の少ないこの形のほうが速い。一覧に無い数字で
+        行が少ないうちは、decode の時間は行の数より回数で決まるので、順に読むより回数の少ないこの形のほうが速い。一覧に無い数字で
         始まる番号は候補に入らない（返しても、使う側が捨てる番号）。
 
         Args:
@@ -491,12 +500,13 @@ class Fork:
             suffix: 途中の文字と締めくくりのトークン。
 
         Returns:
-            一覧ごとの番号の上位と、締めくくりを読み終えた時刻。1 桁目の数字が枝の本数を超えるなど、この形で読めなければ None。
+            一覧ごとの番号の上位と、締めくくりを読み終えた時刻。1 桁目の数字が枝の本数を超える、一覧に無いはずの数字が
+            いちばん確からしい（行の頭に無い番号を見落としている）など、この形で読めなければ None。
         """
         n = len(suffix) + 1
         if not all(1 <= len(v.firsts) <= MAX_TOP for v in views):
             return None
-        if n * sum(len(v.firsts) for v in views) > N_BATCH:
+        if any(n * len(v.firsts) > AT_ONCE_ROWS for v in views):
             return None
         tokens, rows = [], []
         at: list[int] = []
@@ -513,6 +523,8 @@ class Fork:
         row = 0
         for v in views:
             root = self._digit_logps(row + n - 2)
+            if int(root.argmax()) not in v.firsts:
+                return None
             ranked = sorted(((root[d], i, d) for i, d in enumerate(v.firsts)), reverse=True)
             for _, i, _ in ranked[top:]:
                 self._rm(range(v.first + i, v.first + i + 1))

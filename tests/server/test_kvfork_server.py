@@ -241,11 +241,16 @@ def test_plan_seqs_needs_a_free_sequence_for_each_extra_child() -> None:
         program.plan_seqs([1], [0, 0], range(1, 2))
 
 
+SUFFIX = "途中。"  # 途中の文字「途中」と締めくくり「。」
+
+
 def _logps(text: str) -> Any:
-    """系列の中身ごとに決まる、数字 0〜9 の対数確率（モデルの代わり）。"""
+    """系列の中身ごとに決まる、数字 0〜9 の対数確率（モデルの代わり。1 桁目は 0 がいちばん確からしい）。"""
     w = np.array(
         [int(hashlib.sha256(f"{text}{d}".encode()).hexdigest()[:8], 16) + 1 for d in range(10)]
     )
+    if text.endswith(SUFFIX[-1]):
+        w[0] = 2**33
     return np.log(w / w.sum())
 
 
@@ -299,12 +304,9 @@ def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[in
     f._feed = lambda toks, seq, pos: decode(toks, [seq] * len(toks), [*range(pos, pos + len(toks))])
     f._digit_logps = digit_logps
     for k, v in enumerate(f._views):
-        kv[v.base] = kv[v.live] = f"一覧{k}と発話"
+        kv[v.base] = kv[v.live] = "一覧と発話" + "逆" * k  # 2 本目は長さも違う
         v.loaded, v.n_live = True, len(kv[v.live])
     return f, kv, calls
-
-
-SUFFIX = "途中。"  # 途中の文字「途中」と締めくくり「。」
 
 
 @pytest.mark.parametrize(
@@ -317,6 +319,7 @@ SUFFIX = "途中。"  # 途中の文字「途中」と締めくくり「。」
         (1, 3, (0, 9), True),  # 1 桁目が 2 通りだけ
         (1, 3, (0, 1, 2, 9), False),  # 枝の本数を超えたら、順に読む
         (1, 3, (), False),  # 番号が見つからないときも、順に読む
+        (2, 3, (1, 9), False),  # いちばん確からしい 0 が一覧に無いはず = 番号を見落としている
     ],
 )
 def test_ask_matches_a_plain_beam_search(
@@ -344,13 +347,77 @@ def test_ask_matches_a_plain_beam_search(
         assert calls[0] == (len(SUFFIX) + 1) * len(firsts) * views
 
 
-def test_a_long_ending_that_does_not_fit_one_batch_is_read_in_order(
-    monkeypatch: pytest.MonkeyPatch,
+def test_two_lists_may_have_different_first_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = text_fork(monkeypatch, 2)
+    f._views[0].firsts, f._views[1].firsts = (0, 9), (0, 1, 9)
+    before = dict(kv)
+    reply = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    answer = parse_answer(reply)
+    assert "at_once=1" in reply
+    for ids, v in zip((answer.ids, answer.alt_ids), f._views, strict=True):
+        assert list(ids) == [n for n, _ in plain_beam(before[v.live] + SUFFIX, 3, v.firsts)]
+
+
+@pytest.mark.parametrize("failing", [1, 2, 3])
+def test_ask_reads_in_order_when_the_branches_do_not_fit(
+    monkeypatch: pytest.MonkeyPatch, failing: int
 ) -> None:
-    f, _, _ = text_fork(monkeypatch, 1)
+    f, kv, calls = text_fork(monkeypatch, 1)
     f._views[0].firsts = (0, 1, 9)
-    assert "at_once=1" in f.ask(3, "あ" * (program.N_BATCH // 3 - 2), "。")
-    assert "at_once=0" in f.ask(3, "あ" * (program.N_BATCH // 3 - 1), "。")
+    before, decode = dict(kv), f._decode_rows
+
+    def full(*args: Any) -> None:
+        if len(calls) + 1 == failing:
+            calls.append(0)
+            raise RuntimeError("文脈が足りない")
+        decode(*args)
+
+    f._decode_rows = full
+    reply = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    assert "at_once=0" in reply
+    want = plain_beam(before[f._views[0].live] + SUFFIX, 3, tuple(range(10)))
+    assert list(parse_answer(reply).ids) == [n for n, _ in want]
+    assert kv == before
+
+
+def test_a_failed_ask_leaves_no_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = text_fork(monkeypatch, 2)
+    before = dict(kv)
+
+    def full(*_: Any) -> None:
+        raise RuntimeError("文脈が足りない")
+
+    f._decode_rows = full
+    with pytest.raises(RuntimeError, match="足りない"):
+        f.ask(3, SUFFIX[:-1], SUFFIX[-1])
+    assert kv == before
+
+
+def test_decode_rows_fills_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _ = bare_fork(monkeypatch, 1, gen=False)
+    b = types.SimpleNamespace(
+        token=[0] * 2, pos=[0] * 2, n_seq_id=[0] * 2, seq_id=[[0], [0]], logits=[None] * 2
+    )
+    f._batch, f._ctx = b, None
+    codes = iter([0, 0, 1])
+    monkeypatch.setattr(program.lc, "llama_decode", lambda _c, _b: next(codes), raising=False)
+    f._decode_rows([7, 8], [1, 2], [30, 40], [False, True])
+    assert (b.token, b.pos, b.seq_id, b.logits) == ([7, 8], [30, 40], [[1], [2]], [False, True])
+    assert (b.n_tokens, b.n_seq_id) == (2, [1, 1])
+    f._decode_rows([7], [1], [30])
+    assert (b.n_tokens, b.logits[0]) == (1, True)  # 省くとすべて残す
+    with pytest.raises(RuntimeError, match="文脈"):
+        f._decode_rows([7], [1], [30])
+
+
+def test_a_long_ending_is_read_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _, calls = text_fork(monkeypatch, 1)
+    f._views[0].firsts = (0, 1, 9)
+    fits = program.AT_ONCE_ROWS // 3 - 1  # 締めくくりの後ろに番号の 1 桁目が付く
+    assert "at_once=1" in f.ask(3, "あ" * (fits - 1), "。")
+    assert calls[0] == program.AT_ONCE_ROWS
+    assert "at_once=0" in f.ask(3, "あ" * fits, "。")
+    assert 2 * program.AT_ONCE_ROWS <= program.N_BATCH  # 一覧 2 本でも 1 つの batch に入る
 
 
 def test_loading_a_list_remembers_its_first_digits(monkeypatch: pytest.MonkeyPatch) -> None:
