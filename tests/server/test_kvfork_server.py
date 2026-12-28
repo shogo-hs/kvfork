@@ -271,15 +271,32 @@ def plain_beam(text: str, top: int, firsts: tuple[int, ...]) -> list[tuple[str, 
 
 
 def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[int, str], list[int]]:
-    """系列に読ませた文字を持つだけの Fork（KV の代わり）と、decode ごとの行の数。"""
+    """系列に読ませた文字を持つだけの Fork（KV の代わり）と、decode ごとの行の数。
+
+    状態を持つ層は state で真似る。写すと位置の範囲によらず丸ごと差し替わり、途中から後ろだけは消せない。
+    """
     f, _ = bare_fork(monkeypatch, views, gen=False)
     kv: dict[int, str] = {}
+    state: dict[int, str] = {}
     calls: list[int] = []
     rows: list[str | None] = []
 
-    def cp(_m: object, a: int, b: int, _c: int, _d: int) -> None:
-        assert b not in kv, "中身の残る系列に写した"
-        kv[b] = kv[a]
+    def cp(_m: object, a: int, b: int, p0: int, _d: int) -> None:
+        start = max(p0, 0)
+        if len(kv[a]) > start:
+            assert len(kv.get(b, "")) == start, "中身の残る系列に写した"
+            kv[b] = kv.get(b, "") + kv[a][start:]
+        state[b] = state[a]
+
+    def rm(_m: object, seq: int, p0: int, _b: int) -> bool:
+        if p0 > 0 and len(state[seq]) > p0:
+            return False
+        if p0 > 0:
+            kv[seq] = kv[seq][:p0]
+        else:
+            kv.pop(seq, None)
+            state.pop(seq, None)
+        return True
 
     def decode(
         tokens: list[int], seqs: list[int], pos: list[int], out: list[bool] | None = None
@@ -288,7 +305,9 @@ def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[in
         rows.clear()
         for i, (token, seq, p) in enumerate(zip(tokens, seqs, pos, strict=True)):
             assert p == len(kv[seq]), "位置が系列の続きになっていない"
+            assert state.get(seq, "") == kv[seq], "状態と KV が別の文字を読んでいる"
             kv[seq] += chr(token)
+            state[seq] = kv[seq]
             rows.append(kv[seq] if out is None or out[i] else None)
 
     def digit_logps(row: int) -> Any:
@@ -297,18 +316,23 @@ def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[in
         return _logps(text)
 
     monkeypatch.setattr(program.lc, "llama_memory_seq_cp", cp, raising=False)
-    monkeypatch.setattr(
-        program.lc, "llama_memory_seq_rm", lambda _m, s, _a, _b: kv.pop(s, None), raising=False
-    )
+    monkeypatch.setattr(program.lc, "llama_memory_seq_rm", rm, raising=False)
     f._digits = np.array([ord(str(d)) for d in range(10)])
     f._tokenize = lambda text, special: [ord(c) for c in text]
     f._decode_rows = decode
     f._feed = lambda toks, seq, pos: decode(toks, [seq] * len(toks), [*range(pos, pos + len(toks))])
     f._digit_logps = digit_logps
     for k, v in enumerate(f._views):
-        kv[v.base] = kv[v.live] = "一覧と発話" + "逆" * k  # 2 本目は長さも違う
-        v.loaded, v.n_live = True, len(kv[v.live])
+        kv[v.base] = "一覧" + "逆" * k  # 2 本目は長さも違う
+        kv[v.live] = kv[v.base] + "と発話"
+        v.loaded, v.n_base, v.n_live = True, len(kv[v.base]), len(kv[v.live])
+    state.update(kv)
     return f, kv, calls
+
+
+def with_branches(f: Any, before: dict[int, str]) -> dict[int, str]:
+    """Q のあとの系列の中身。枝はどれも一覧だけを持ち、一覧と発話の系列は変わらない。"""
+    return before | {seq: before[v.base] for v in f._views for seq in v.branches}
 
 
 @pytest.mark.parametrize(
@@ -343,7 +367,7 @@ def test_ask_matches_a_plain_beam_search(
         want = plain_beam(before[v.live] + SUFFIX, top, firsts if at_once else tuple(range(10)))
         assert list(ids) == [n for n, _ in want]
         assert probs == pytest.approx([math.exp(lp) for _, lp in want], abs=1e-6)
-    assert kv == before  # 枝を残さず、一覧と発話の系列は変えない
+    assert kv == with_branches(f, before)
     if at_once:  # 締めくくりと 1 桁目で 1 回、2・3 桁目で 1 回ずつ
         assert len(calls) == 3
         assert calls[0] == (len(SUFFIX) + 1) * len(firsts) * views
@@ -379,10 +403,84 @@ def test_ask_reads_in_order_when_the_branches_do_not_fit(
     assert "at_once=0" in reply
     want = plain_beam(before[f._views[0].live] + SUFFIX, 3, tuple(range(10)))
     assert list(parse_answer(reply).ids) == [n for n, _ in want]
-    assert kv == before
+    assert kv == with_branches(f, before)
 
 
-def test_a_failed_ask_leaves_no_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+def copies_from_the_start(f: Any, monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """このあとの、一覧ごと丸ごと写す組（元, 先）を残す。"""
+    whole: list[tuple[int, int]] = []
+    cp = program.lc.llama_memory_seq_cp
+
+    def spy(m: object, a: int, b: int, p0: int, p1: int) -> None:
+        if p0 <= 0:
+            whole.append((a, b))
+        cp(m, a, b, p0, p1)
+
+    monkeypatch.setattr(program.lc, "llama_memory_seq_cp", spy, raising=False)
+    return whole
+
+
+@pytest.mark.parametrize("firsts", [(0, 1, 9), ()])  # まとめて読む形と、順に読む形
+def test_the_list_is_copied_to_the_branches_only_once(
+    monkeypatch: pytest.MonkeyPatch, firsts: tuple[int, ...]
+) -> None:
+    f, kv, _ = text_fork(monkeypatch, 2)
+    for v in f._views:
+        v.firsts = firsts
+    whole = copies_from_the_start(f, monkeypatch)
+    first = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    assert whole == [(v.base, seq) for v in f._views for seq in v.branches]
+    for v in f._views:  # 発話が伸びても、一覧は写し直さない
+        f._feed([ord("続")], v.live, v.n_live)
+        v.n_live += 1
+    second = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    assert len(whole) == 2 * MAX_TOP
+    assert parse_answer(first) != parse_answer(second)
+    want = plain_beam(kv[f._views[0].live] + SUFFIX, 3, firsts or tuple(range(10)))
+    assert list(parse_answer(second).ids) == [n for n, _ in want]
+
+
+def test_branches_are_copied_again_when_the_tail_cannot_be_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = text_fork(monkeypatch, 1)
+    f._views[0].firsts = (0, 1, 9)
+    before, rm = dict(kv), program.lc.llama_memory_seq_rm
+    monkeypatch.setattr(
+        program.lc, "llama_memory_seq_rm", lambda m, s, a, b: a <= 0 and rm(m, s, a, b)
+    )
+    want = plain_beam(before[f._views[0].live] + SUFFIX, 3, (0, 1, 9))
+    for _ in range(2):
+        answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+        assert list(answer.ids) == [n for n, _ in want]
+        assert kv == with_branches(f, before)
+
+
+def test_a_new_second_list_replaces_the_one_in_the_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = text_fork(monkeypatch, 2)
+    for v in f._views:
+        v.firsts = (0, 1, 9)
+    f.ask(3, SUFFIX[:-1], SUFFIX[-1])
+    alt = f._views[1]
+    feed = f._feed
+
+    def fresh_feed(toks: list[int], seq: int, pos: int) -> None:
+        if pos == 0:
+            assert seq not in kv, "中身の残る系列に一覧を読ませた"
+            kv[seq] = ""
+        feed(toks, seq, pos)
+
+    f._feed = fresh_feed
+    text = "別の長い一覧\n0000 住所\n1000 料金\n9999 （まだ）\n"
+    f.load_alt(text)
+    assert not set(alt.branches) & set(kv)  # 前の一覧を残さない（文脈を占める）
+    answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    assert list(answer.alt_ids) == [n for n, _ in plain_beam(text + SUFFIX, 3, (0, 1, 9))]
+
+
+def test_a_failed_ask_leaves_only_the_list_in_the_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     f, kv, _ = text_fork(monkeypatch, 2)
     before = dict(kv)
 
@@ -392,7 +490,7 @@ def test_a_failed_ask_leaves_no_branches(monkeypatch: pytest.MonkeyPatch) -> Non
     f._decode_rows = full
     with pytest.raises(RuntimeError, match="足りない"):
         f.ask(3, SUFFIX[:-1], SUFFIX[-1])
-    assert kv == before
+    assert kv == with_branches(f, before)
 
 
 def judge_fork(
@@ -471,6 +569,22 @@ def test_a_failed_judge_leaves_the_work_area_for_the_next_ask(
     want = plain_beam(before[f._views[0].live] + SUFFIX, 3, (0, 1, 9))
     answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
     assert list(answer.ids) == [n for n, _ in want]
+
+
+@pytest.mark.parametrize("views", [1, 2])
+def test_judge_and_ask_take_turns_in_the_work_area(
+    monkeypatch: pytest.MonkeyPatch, views: int
+) -> None:
+    f, kv, _ = judge_fork(monkeypatch, views)
+    for v in f._views:
+        v.firsts = (0, 1, 9)
+    before = dict(kv)
+    answers, probs = [], []
+    for _ in range(2):
+        answers.append(parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")))
+        probs.append(f.judge("頭", ["候補 1", "候補 2"]).split("\t")[0])
+        assert kv == before  # 判定のあとは、枝の一覧も残らない
+    assert answers[0] == answers[1] and probs[0] == probs[1]
 
 
 def test_judge_rejects_no_candidates_and_too_many(monkeypatch: pytest.MonkeyPatch) -> None:

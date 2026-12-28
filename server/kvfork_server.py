@@ -12,7 +12,10 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
   系列を命令の間で持ち越す）。1 命令で長く GPU を占めると、先読みと判定が待たされるため。
 
 どの系列も途中から巻き戻さない。系列の途中から後ろだけを消せないモデル（状態を持つ層のあるハイブリッドのモデル）でも
-動くように、系列は丸ごと消すか、丸ごと写すだけにしている。
+動くように、一覧と発話の系列は丸ごと消すか、丸ごと写すだけにしている。
+
+番号の枝には、命令が終わっても一覧の分を残し、次の Q では発話の分だけを写す（Fork._rewind）。系列を丸ごと写す・消す時間は
+一覧の長さに比例し、4 万トークンでは 1 本で数 ms かかるため。
 
 系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
 
@@ -20,8 +23,8 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
     書き出し        2 本      頭と続き（--gen のときだけ）
     作業場所        5 本      番号の枝（一覧ごとに MAX_TOP 本）と、判定の頭と候補が、順番に使う（--views 2 なら 6 本）
 
-命令は 1 つずつ実行し、番号の枝も判定も命令の終わりに捨てるので、同じ系列を使い回せる。状態を持つ層のあるモデルでは、
-系列を 1 本確保するごとにメモリを使う。
+命令は 1 つずつ実行し、番号の枝は命令の終わりに一覧だけの状態に戻し、判定は始める前と終わりに作業場所を空にするので、
+同じ系列を使い回せる。状態を持つ層のあるモデルでは、系列を 1 本確保するごとにメモリを使う。
 
 標準入力の 1 行 = 1 命令（本文の改行は \n、バックスラッシュは \\ と書く）。命令ごとに標準出力へ 1 行返す
 （「OK タブ 本文 タブ ms=<時間>」か「ERR タブ <理由>」）。起動してモデルを読み終えたら READY を出す。
@@ -89,6 +92,7 @@ class View:
         n_live: 発話まで足したトークン数。
         loaded: 一覧を読んだか。
         firsts: 一覧の番号の 1 桁目に出る数字。
+        ready: 枝がどれも一覧だけを読んだ状態か（偽なら、次の Q の前に一覧の系列から丸ごと写す）。
     """
 
     base: int
@@ -98,6 +102,12 @@ class View:
     n_live: int = 0
     loaded: bool = False
     firsts: tuple[int, ...] = ()
+    ready: bool = False
+
+    @property
+    def branches(self) -> range:
+        """番号の枝の系列。"""
+        return range(self.first, self.first + MAX_TOP)
 
 
 @dataclass
@@ -212,7 +222,7 @@ def plan_seqs(
     """ビーム探索で候補が入れ替わるときの、系列の付け替えを決める（モデルに触れない）。
 
     子を持つ候補の系列は、最初の子がそのまま引き継ぐ（写さない）。同じ親の 2 番目からの子だけを空いた系列に写し、
-    子の無い候補の系列は消す。系列の中身を毎回まるごと写し直すより、写しと削除の回数が少ない
+    子の無い候補の系列は一覧だけの状態に戻す。系列の中身を毎回写し直すより、写しと削除の回数が少ない
     （文脈が長いと 1 回の写しが数 ms かかる）。
 
     Args:
@@ -221,7 +231,7 @@ def plan_seqs(
         pool: 枝に使ってよい系列（今の候補と新しい候補の数以上の本数）。
 
     Returns:
-        新しい候補 j を読ませる系列、写す組（元, 先）、消す系列。消してから写す。
+        新しい候補 j を読ませる系列、写す組（元, 先）、戻す系列。戻してから写す。
 
     Raises:
         ValueError: 空いた系列が足りない場合。
@@ -348,7 +358,7 @@ class Fork:
         lc.llama_memory_clear(self._mem, True)
         for v in self._views:
             v.n_base = v.n_live = 0
-            v.loaded = False
+            v.loaded = v.ready = False
         self._head, self._gen = "", None  # 書き出しの系列も消えた
         n = self._load_view(self._views[0], text)
         return f"n={n}\t" + self.reset()
@@ -370,7 +380,8 @@ class Fork:
         if not self._views[0].loaded:
             raise ValueError("先に P で 1 本目の一覧を読ませてください")
         v = self._views[1]
-        self._rm((v.base, v.live))
+        self._rm((v.base, v.live, *v.branches))  # 枝にも前の一覧が残っている
+        v.ready = False
         n = self._load_view(v, text)
         self._reset_view(v)
         return f"n={n}\ttotal={v.n_live}"
@@ -435,18 +446,18 @@ class Fork:
             raise ValueError("締めくくりが空")
         started = time.perf_counter()
         views = self._loaded()
-        self._drop_branches(views)
+        self._fill_branches(views)
         try:
             try:
                 at_once = self._ask_at_once(views, top, suffix)
             except RuntimeError:  # 締めくくりを枝の数だけ読むので、文脈の残りが少ないと先に落ちる
                 at_once = None
             if at_once is None:
-                self._drop_branches(views)
+                self._rewind_branches(views)
             found, read_at = at_once or self._ask_in_order(views, top, suffix)
             read_ms, out_ms = (read_at - started) * 1000, (time.perf_counter() - read_at) * 1000
-        finally:  # 失敗しても枝を残さない（残すと文脈を占めて、次の発話や判定まで落ちる）
-            self._drop_branches(views)
+        finally:  # 失敗しても枝に発話を残さない（残すと文脈を占めて、次の発話や判定まで落ちる）
+            self._rewind_branches(views)
         parts = [
             ",".join(b.number for b in found[0]),
             ",".join(f"{np.exp(b.logp):.6f}" for b in found[0]),
@@ -458,9 +469,34 @@ class Fork:
             parts.append("alt_p=" + ",".join(f"{np.exp(b.logp):.6f}" for b in found[1]))
         return "\t".join(parts)
 
-    def _drop_branches(self, views: list[View]) -> None:
+    def _fill_branches(self, views: list[View]) -> None:
+        """枝がまだ一覧を持っていなければ、一覧の系列から丸ごと写す（一覧か判定を読んだあとの 1 回だけ）。"""
         for v in views:
-            self._rm(range(v.first, v.first + MAX_TOP))
+            if not v.ready:
+                self._rm(v.branches)
+                for seq in v.branches:
+                    lc.llama_memory_seq_cp(self._mem, v.base, seq, -1, -1)
+                v.ready = True
+
+    def _rewind_branches(self, views: list[View]) -> None:
+        for v in views:
+            for seq in v.branches:
+                self._rewind(v, seq)
+
+    def _rewind(self, v: View, seq: int) -> None:
+        """枝を、一覧だけを読んだ状態に戻す（KV の一覧の分には触れない）。
+
+        状態を持つ層は、系列の途中から後ろだけを消せない。先に一覧の系列から写すと、llama.cpp は位置の範囲によらず状態を
+        一覧の終わりのものに差し替えるので、そのあとなら発話から後ろを消せる。消せなければ、丸ごと写し直す。
+        """
+        lc.llama_memory_seq_cp(self._mem, v.base, seq, v.n_base, -1)
+        if not lc.llama_memory_seq_rm(self._mem, seq, v.n_base, -1):
+            self._rm((seq,))
+            lc.llama_memory_seq_cp(self._mem, v.base, seq, -1, -1)
+
+    def _fork(self, v: View, src: int, dst: int) -> None:
+        """一覧だけを読んだ枝 dst を、src（発話の系列か、ほかの枝）と同じ状態にする（一覧の後ろだけを写す）。"""
+        lc.llama_memory_seq_cp(self._mem, src, dst, v.n_base, -1)
 
     def _ask_in_order(
         self, views: list[View], top: int, suffix: list[int]
@@ -476,7 +512,7 @@ class Fork:
             一覧ごとの番号の上位と、締めくくりを読み終えた時刻。
         """
         for v in views:
-            lc.llama_memory_seq_cp(self._mem, v.live, v.first, -1, -1)
+            self._fork(v, v.live, v.first)
             self._feed(suffix[:-1], v.first, v.n_live)
         # 締めくくりの最後のトークンは、一覧ごとの枝に同じ batch で読ませ、番号の 1 桁目の確率をまとめて得る
         pos = [v.n_live + len(suffix) - 1 for v in views]
@@ -514,7 +550,7 @@ class Fork:
         out: list[bool] = []
         for v in views:
             for i, d in enumerate(v.firsts):
-                lc.llama_memory_seq_cp(self._mem, v.live, v.first + i, -1, -1)
+                self._fork(v, v.live, v.first + i)
                 tokens += [*suffix, int(self._digits[d])]
                 rows += [v.first + i] * n
                 at += range(v.n_live, v.n_live + n)
@@ -528,7 +564,7 @@ class Fork:
                 return None
             ranked = sorted(((root[d], i, d) for i, d in enumerate(v.firsts)), reverse=True)
             for _, i, _ in ranked[top:]:
-                self._rm(range(v.first + i, v.first + i + 1))
+                self._rewind(v, v.first + i)
             ranked = ranked[:top]
             beams.append([Beam(str(d), logp) for logp, _, d in ranked])
             seqs.append([v.first + i for _, i, _ in ranked])
@@ -597,7 +633,7 @@ class Fork:
                 )[:top]
                 parents = [parent for _, parent, _ in scored]
                 if step < DIGITS - 1:  # 最後の桁は読ませないので、系列を付け替えない
-                    seqs[k] = self._reassign(seqs[k], parents, range(v.first, v.first + MAX_TOP))
+                    seqs[k] = self._reassign(v, seqs[k], parents)
                 beams[k] = [
                     Beam(beams[k][parent].number + str(d), logp) for logp, parent, d in scored
                 ]
@@ -616,22 +652,22 @@ class Fork:
                 row += len(beams[k])
         return beams
 
-    def _reassign(self, held: list[int], parents: list[int], pool: range) -> list[int]:
-        """新しい候補に系列を割り当てる（plan_seqs の計画どおりに消して写す）。
+    def _reassign(self, v: View, held: list[int], parents: list[int]) -> list[int]:
+        """新しい候補に系列を割り当てる（plan_seqs の計画どおりに、一覧だけの状態に戻してから写す）。
 
         Args:
+            v: 候補を読ませている一覧。
             held: 今の候補 i を読ませている系列。
             parents: 新しい候補 j の親（今の候補の番号）。
-            pool: 枝に使ってよい系列。
 
         Returns:
             新しい候補 j を読ませる系列。
         """
-        out, copies, drops = plan_seqs(held, parents, pool)
+        out, copies, drops = plan_seqs(held, parents, v.branches)
         for seq in drops:
-            lc.llama_memory_seq_rm(self._mem, seq, -1, -1)
+            self._rewind(v, seq)
         for src, dst in copies:
-            lc.llama_memory_seq_cp(self._mem, src, dst, -1, -1)
+            self._fork(v, src, dst)
         return out
 
     def judge(self, head: str, cands: list[str]) -> str:
@@ -650,6 +686,9 @@ class Fork:
         if not 1 <= len(cands) <= MAX_JUDGE or not all(cands):
             raise ValueError(f"候補は 1〜{MAX_JUDGE} 件で、空の候補は送れません")
         started = time.perf_counter()
+        self._rm(self._work)  # 番号の枝に残した一覧を消して、判定に使う
+        for v in self._views:
+            v.ready = False
         try:
             probs, n_head = self._judge(head, cands)
         finally:  # 失敗しても判定の系列を残さない（残すと、同じ系列を使う先読みの枝を作れない）
