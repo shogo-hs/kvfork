@@ -55,7 +55,7 @@ def test_two_views_average_the_reversed_list_into_the_first_numbers() -> None:
         assert got.alt_ids == ("0001", "9999")
         assert [(n, round(p, 6)) for n, p in merge(got, len(ROWS), 3)] == [
             ("0001", 0.7),
-            ("9999", 0.25),
+            ("9999", 0.2),  # 平均ではなく低いほう
             ("0000", 0.05),
         ]
         assert (await seen(k)).startswith("PP1")  # 起こしたら 1 本目、2 本目の順に読ませる
