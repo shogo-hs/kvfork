@@ -83,8 +83,8 @@ testpaths = ["tests"]
 [tool.mutmut]
 # テスト全体が確かめていない振る舞いを、コードをわざと壊して見つける（テンプレート ADR 0010）
 source_paths = ["src/"]
-# mutmut は mutants/ にコピーを作ってそこでテストを流す。tests/tools が import する tools/ も要る
-also_copy = ["tools/"]
+# mutmut は mutants/ にコピーを作ってそこでテストを流す。テストが読み込む tools/ と server/ も要る
+also_copy = ["tools/", "server/"]
 # 変異を入れたコードではカバレッジの門（80%）を通らないので、mutmut の中では測らない
 pytest_add_cli_args = ["--no-cov"]
 
