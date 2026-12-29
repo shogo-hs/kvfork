@@ -2,11 +2,15 @@
 
 先読みは一覧の前にある候補ほど上位に出やすい。同じ一覧を逆に並べて番号を振り直した 2 本目も読ませ、
 2 本の確率を 1 本目の番号にそろえて平均すると、並びの偏りを打ち消せる。
+「まだ手がかりが無い」（予約番号）だけは平均せず、2 本がそろって言ったときだけ強く数える。
 """
 
 from collections.abc import Sequence
 
 from kvfork.domain.protocol import NONE, Answer
+
+# 行の中身と関係なく出やすい番号（Qwen 3.8 27B で実測）。2 本目では別の行に当たるので、片方だけの支持は当てにしない
+HABIT = "0999"
 
 
 def numbered(rows: Sequence[str]) -> dict[str, str]:
@@ -66,7 +70,8 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     """Q の返事の上位を、1 本目の番号と確率の高い順に直す。
 
     2 本目の上位があれば、番号を 1 本目に直して、2 本の確率を平均する（片方にしか出ない番号は、もう片方を 0 とみる）。
-    一覧に無い番号は捨てる。予約番号（9999）は 2 本で同じ番号として合わせる。
+    予約番号（9999）は平均ではなく低いほうを使い、片方の一覧で答えが見つかったときに上へ残らないようにする。
+    中身と関係なく出やすい番号（HABIT）は、もう片方の上位に同じ行が無ければ捨てる。一覧に無い番号も捨てる。
 
     Args:
         answer: Q の返事。
@@ -76,13 +81,32 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     Returns:
         (1 本目の番号, 確率) の、確率の高い順の上位 top 件。
     """
-    lists = [(answer.ids, answer.probs, {f"{i:04d}": f"{i:04d}" for i in range(count)})]
+    second = reversed_numbers(count)
+    views = [_by_row(answer.ids, answer.probs, {number: number for number in second})]
     if answer.alt_ids:
-        lists.append((answer.alt_ids, answer.alt_probs, reversed_numbers(count)))
+        views.append(_by_row(answer.alt_ids, answer.alt_probs, second))
     score: dict[str, float] = {}
-    for ids, probs, to_first in lists:
-        for number, prob in zip(ids, probs, strict=True):
-            key = NONE if number == NONE else to_first.get(number)
-            if key is not None:
-                score[key] = score.get(key, 0.0) + prob / len(lists)
+    for row in dict.fromkeys(row for view in views for row in view):
+        found = [view[row] for view in views if row in view]
+        if len(found) < len(views) and found[0][0] == HABIT:
+            continue
+        probs = [prob for _, prob in found] + [0.0] * (len(views) - len(found))
+        score[row] = min(probs) if row == NONE else sum(p / len(views) for p in probs)
     return sorted(score.items(), key=lambda kv: -kv[1])[:top]
+
+
+def _by_row(
+    ids: Sequence[str], probs: Sequence[float], to_first: dict[str, str]
+) -> dict[str, tuple[str, float]]:
+    """一覧 1 本の上位を、1 本目の番号で引けるようにする。一覧に無い番号は捨てる。
+
+    Args:
+        ids: その一覧での番号。
+        probs: ids と同じ並びの確率。
+        to_first: その一覧の番号 → 1 本目の番号。
+
+    Returns:
+        1 本目の番号 → (その一覧での番号, 確率)。予約番号はそのまま入る。
+    """
+    known = {**to_first, NONE: NONE}
+    return {known[n]: (n, p) for n, p in zip(ids, probs, strict=True) if n in known}

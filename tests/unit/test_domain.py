@@ -66,4 +66,29 @@ def test_merge_of_one_view_drops_unknown_numbers_and_keeps_the_order() -> None:
 def test_merge_of_two_views_averages_on_the_first_numbers() -> None:
     answer = Answer(("0000", "9999"), (0.6, 0.4), ("0000", "9999"), (0.9, 0.1))
     # 2 本目の 0000 は、3 行の一覧の 1 本目の 0002
-    assert merge(answer, 3, 3) == [("0002", 0.45), ("0000", 0.3), ("9999", 0.25)]
+    assert merge(answer, 3, 3) == [("0002", 0.45), ("0000", 0.3), ("9999", 0.1)]
+
+
+def test_merge_puts_no_clue_first_only_when_both_views_say_so() -> None:
+    split = Answer(("9999", "0001"), (0.9, 0.1), ("0001", "9999"), (0.7, 0.2))
+    assert merge(split, 3, 3) == [("0001", pytest.approx(0.4)), ("9999", 0.2)]
+    one_sided = Answer(("9999",), (0.9,), ("0001",), (0.6,))
+    assert merge(one_sided, 3, 3) == [("0001", 0.3), ("9999", 0.0)]
+    agreed = Answer(("9999", "0001"), (0.8, 0.2), ("9999", "0001"), (0.6, 0.4))
+    assert merge(agreed, 3, 1) == [("9999", 0.6)]
+
+
+def test_merge_drops_the_habit_number_that_only_one_view_supports() -> None:
+    # 1,100 行の一覧: 2 本目の 0999 は 1 本目の 0100
+    first = Answer(("0999", "0005"), (0.5, 0.2), ("9999",), (0.6,))
+    assert merge(first, 1100, 3) == [("0005", 0.1), ("9999", 0.0)]
+    second = Answer(("9999", "0005"), (0.6, 0.2), ("0999",), (0.5,))
+    assert merge(second, 1100, 3) == [("0005", 0.1), ("9999", 0.0)]
+    # 2 本目の番号が 0999 でなければ、1 本目の 0999 に当たる行でも捨てない
+    assert merge(Answer(("9999",), (0.6,), ("0100",), (0.5,)), 1100, 1) == [("0999", 0.25)]
+
+
+def test_merge_keeps_the_habit_number_that_every_view_supports() -> None:
+    both = Answer(("0999", "0100"), (0.6, 0.2), ("0100", "0999"), (0.4, 0.1))
+    assert merge(both, 1100, 3) == [("0999", 0.5), ("0100", pytest.approx(0.15))]
+    assert merge(Answer(("0999",), (0.6,)), 1100, 3) == [("0999", 0.6)]
