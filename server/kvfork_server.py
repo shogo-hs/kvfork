@@ -336,10 +336,16 @@ class Fork:
         return np.ctypeslib.as_array(ptr, shape=(self._n_vocab,))
 
     def _digit_logps(self, row: int) -> np.ndarray:
-        """次のトークンが数字 0〜9 である対数確率を、row 番目の出力から読む。"""
-        logits = self._logits(row).astype(np.float64)
+        """次のトークンが数字 0〜9 である対数確率を、row 番目の出力から読む。
+
+        全部の語彙（約 25 万）の和は、出力と同じ単精度のまま計算する。一覧 2 本の Q では
+        20 行ほど読み、その間は GPU が待つため。
+        """
+        logits = self._logits(row)
         top = logits.max()
-        logps: np.ndarray = logits[self._digits] - top - np.log(np.exp(logits - top).sum())
+        weights = logits - top
+        total = np.exp(weights, out=weights).sum()
+        logps: np.ndarray = logits[self._digits].astype(np.float64) - float(top) - np.log(total)
         return logps
 
     def _rm(self, seqs: Iterable[int]) -> None:
