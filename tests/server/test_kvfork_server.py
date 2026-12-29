@@ -611,6 +611,23 @@ def test_decode_rows_fills_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
         f._decode_rows([7], [1], [30])
 
 
+# 300 は、最大を引かずに exp をとると単精度であふれる大きさ
+@pytest.mark.parametrize("scale", [3.0, 300.0])
+def test_digit_probabilities_match_the_double_precision_softmax(
+    monkeypatch: pytest.MonkeyPatch, scale: float
+) -> None:
+    f, _ = bare_fork(monkeypatch, 1, gen=False)
+    f._digits = np.arange(100, 110)
+    logits = np.random.default_rng(0).normal(0, scale, 250_000).astype(np.float32)
+    logits[f._digits] = logits.max() + np.arange(10, dtype=np.float32) / 2
+    before = logits.copy()
+    f._logits = lambda row: logits
+    exact = logits.astype(np.float64) - float(logits.max())
+    want = np.exp(exact[f._digits]) / np.exp(exact).sum()
+    assert np.exp(f._digit_logps(0)) == pytest.approx(want, abs=1e-6)
+    assert (logits == before).all()  # llama.cpp の出力の欄は書き換えない
+
+
 def test_a_long_ending_is_read_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
     f, _, calls = text_fork(monkeypatch, 1)
     f._views[0].firsts = (0, 1, 9)
