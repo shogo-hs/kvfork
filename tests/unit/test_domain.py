@@ -104,3 +104,31 @@ def test_merge_keeps_the_habit_number_that_every_view_supports() -> None:
     both = Answer(("0999", "0100"), (0.6, 0.2), ("0100", "0999"), (0.4, 0.1))
     assert merge(both, 1100, 3) == [("0999", 0.5), ("0100", pytest.approx(0.15))]
     assert merge(Answer(("0999",), (0.6,)), 1100, 3) == [("0999", 0.6)]
+
+
+def test_merge_keeps_recent_rows_below_the_first_at_half_the_probability() -> None:
+    old = Answer(("0002", "0001", "9999"), (0.8, 0.1, 0.1))
+    older = Answer(("0003", "0002"), (0.6, 0.2))
+    now = Answer(("0000", "0001", "0004"), (0.5, 0.3, 0.1), before=(old, older))
+    assert merge(now, 5, 5) == [
+        ("0000", 0.5),
+        ("0002", 0.4),  # 1 つ前の 0.8 の半分。2 つ前の 0.2 の 4 分の 1 より高い
+        ("0001", 0.3),  # 今の確率のほうが高いので、そのまま
+        ("0003", 0.15),  # 2 つ前の 0.6 の 4 分の 1
+        ("0004", 0.1),
+    ]
+    assert merge(now, 5, 1) == [("0000", 0.5)]
+
+
+def test_merge_decides_the_first_and_no_clue_from_the_latest_answer_alone() -> None:
+    old = Answer(("9999", "0001", "0000"), (0.6, 0.9, 0.3))
+    # 前の返事の行は、割り引いても今の 1 位より高ければ、1 位と同じ確率にして下に置く。前の 9999 は戻さない
+    assert merge(Answer(("0000",), (0.2,), before=(old,)), 3, 3) == [("0000", 0.2), ("0001", 0.2)]
+    # 今の返事に使える番号が無ければ、前の行だけを返さない
+    assert merge(Answer(("7777",), (0.9,), before=(old,)), 3, 3) == []
+
+
+def test_merge_reads_both_views_of_a_recent_answer() -> None:
+    old = Answer(("0001",), (0.4,), ("0000",), (0.8,))  # 2 本目の 0000 は 1 本目の 0002
+    now = Answer(("0000",), (0.6,), ("0002",), (0.6,), before=(old,))
+    assert merge(now, 3, 3) == [("0000", 0.6), ("0002", 0.2), ("0001", 0.1)]

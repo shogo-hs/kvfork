@@ -5,6 +5,9 @@
 「まだ手がかりが無い」（予約番号）だけは平均せず、2 本がそろって言ったときだけ強く数える。
 予約番号を除いた 1 位が 2 本で同じ行なら、手がかりはあるとみなして予約番号を外す。並びも番号も違う 2 本が、
 手がかりの無いまま同じ行を選ぶことは少ないため。
+
+1 位はいつも今の返事だけで決める。2 位から下は、同じ話の直前の返事にあった行も、確率を割り引いて候補に残す。
+話が数文字進んだだけで、有力だった行が上位から消えることがあるため。
 """
 
 from collections.abc import Sequence
@@ -13,6 +16,7 @@ from kvfork.domain.protocol import NONE, Answer
 
 # 行の中身と関係なく出やすい番号（Qwen 3.8 27B で実測）。2 本目では別の行に当たるので、片方だけの支持は当てにしない
 HABIT = "0999"
+KEEP = 0.5  # これまでの返事の行の確率に、1 回さかのぼるごとに掛ける割合
 
 
 def numbered(rows: Sequence[str]) -> dict[str, str]:
@@ -75,6 +79,8 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     予約番号（9999）は平均ではなく低いほうを使い、片方の一覧で答えが見つかったときに上へ残らないようにする。
     予約番号を除いた 1 位が 2 本で同じ行なら、予約番号は返さない。
     中身と関係なく出やすい番号（HABIT）は、もう片方の上位に同じ行が無ければ捨てる。一覧に無い番号も捨てる。
+    これまでの返事（answer.before）の行は、確率を割り引いて 2 位から下に入れる。1 位と予約番号は今の返事だけで決め、
+    今の返事に使える番号が無ければ何も返さない。
 
     Args:
         answer: Q の返事。
@@ -82,7 +88,31 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
         top: 返す件数。
 
     Returns:
-        (1 本目の番号, 確率) の、確率の高い順の上位 top 件。
+        (1 本目の番号, 確率) の、確率の高い順の上位 top 件。これまでの返事から残した行の確率は、
+        割り引いたあとの値で、1 位の確率を超えない。
+    """
+    ranked = sorted(_scores(answer, count).items(), key=lambda kv: -kv[1])
+    if not ranked:
+        return []
+    first, best = ranked[0]
+    rest = dict(ranked[1:])
+    for back, old in enumerate(answer.before, 1):
+        for row, prob in _scores(old, count).items():
+            if row not in (first, NONE):
+                rest[row] = max(rest.get(row, 0.0), prob * KEEP**back)
+    others = sorted(rest.items(), key=lambda kv: -kv[1])
+    return [(first, best), *((row, min(prob, best)) for row, prob in others)][:top]
+
+
+def _scores(answer: Answer, count: int) -> dict[str, float]:
+    """返事 1 つの 2 本の上位を、1 本目の番号ごとの確率にまとめる（これまでの返事は見ない）。
+
+    Args:
+        answer: Q の返事。
+        count: 一覧の行の数。
+
+    Returns:
+        1 本目の番号 → 確率。予約番号はそのまま入る。
     """
     second = reversed_numbers(count)
     views = [_by_row(answer.ids, answer.probs, {number: number for number in second})]
@@ -98,7 +128,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     leaders = [next((row for row in view if row != NONE), None) for view in views]
     if len(views) > 1 and leaders[0] is not None and leaders[0] == leaders[1]:
         score.pop(NONE, None)
-    return sorted(score.items(), key=lambda kv: -kv[1])[:top]
+    return score
 
 
 def _by_row(

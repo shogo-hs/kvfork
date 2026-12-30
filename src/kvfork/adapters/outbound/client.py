@@ -12,8 +12,10 @@ import json
 import os
 import signal
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from kvfork.domain.protocol import (
+    MAX_BEFORE,
     MAX_JUDGE,
     MAX_TOP,
     Answer,
@@ -55,6 +57,7 @@ class Kvfork:
         self._setup: tuple[str, ...] = ()  # 起こしたときに最初に送る命令（一覧の読み込み）
         self._fed = ""  # プログラムの発話に足し終えた確定の文字
         self._fed_epoch = 0  # その文字を足したときの epoch
+        self._before: tuple[Answer, ...] = ()  # 今の発話のこれまでの返事（新しい順）
         self.epoch = 0
 
     def preload(self, *lines: str) -> None:
@@ -148,9 +151,10 @@ class Kvfork:
             top: 読む件数（1〜MAX_TOP）。
 
         Returns:
-            番号の上位と確率（2 本目の一覧を読ませていれば、2 本目の上位も）。
+            番号の上位と確率（2 本目の一覧を読ませていれば、2 本目の上位も）。発話を空にしてからの直前の返事も
+            before に添える。
         """
-        return parse_answer(await self.run(self._ask, final, interim, tail, top))
+        return await self.run(self._ask, final, interim, tail, top)
 
     async def yes_probs(self, head: str, cands: list[str]) -> list[float]:
         """判定の頭と候補の続きを渡し、候補ごとに「はい」の確率を読む。
@@ -211,15 +215,18 @@ class Kvfork:
 
     async def _reset(self) -> None:
         await self.send("R")
-        self._fed, self._fed_epoch = "", self.epoch
+        self._fed, self._fed_epoch, self._before = "", self.epoch, ()
 
-    async def _ask(self, final: str, interim: str, tail: str, top: int) -> list[str]:
+    async def _ask(self, final: str, interim: str, tail: str, top: int) -> Answer:
         if self._fed_epoch != self.epoch or not final.startswith(self._fed):
             await self._reset()
         if final != self._fed:
             await self.send("A " + escape(final[len(self._fed) :]))
             self._fed = final
-        return await self.send(f"Q {top} {field(interim)}\t{escape(tail)}")
+        got = parse_answer(await self.send(f"Q {top} {field(interim)}\t{escape(tail)}"))
+        answer = replace(got, before=self._before)
+        self._before = (got, *self._before)[:MAX_BEFORE]
+        return answer
 
     def _kill(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
