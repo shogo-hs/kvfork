@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from kvfork import Kvfork, listing, merge, numbered, reversed_listing
+from kvfork import Answer, Kvfork, listing, merge, numbered, reversed_listing
 
 COMMAND = f"{sys.executable} {Path(__file__).parent / 'fake_kvfork.py'}"
 ROWS = numbered(["みかんの値段", "りんごの値段", "ぶどうの値段"])
@@ -40,7 +40,11 @@ def test_one_view_keeps_known_numbers_and_the_reserved_one() -> None:
         waiting = await k.ask("こんにちは", "えっと", TAIL)
         assert merge(waiting, len(ROWS), 3) == [("9999", 0.6), ("0000", 0.3)]  # 7777 は一覧に無い
         got = await k.ask("こんにちは", "りんごの", TAIL)  # 途中の文字も確率に効く
-        assert merge(got, len(ROWS), 3) == [("0001", 0.6), ("9999", 0.3), ("0000", 0.1)]
+        assert merge(got, len(ROWS), 3) == [
+            ("0001", 0.6),
+            ("9999", 0.3),
+            ("0000", 0.15),  # 今の 0.1 より、1 つ前の返事の 0.3 の半分のほうが高い
+        ]
         assert await heard(k) == "こんにちは"  # 途中の文字は発話に足さない
         await k.close()
 
@@ -83,6 +87,27 @@ def test_final_text_is_appended_once_and_rebuilt_when_it_changes() -> None:
         await k.ask("みかんは", "", TAIL)  # 前回の続きでない → 空にして全文を足す
         assert await heard(k) == "みかんは"
         assert await seen(k) == "PR" + "AQ" + "AQ" + "H" + "RAQ" + "H" + "L"
+        await k.close()
+
+    asyncio.run(scenario())
+
+
+def test_an_answer_carries_the_last_two_answers_of_the_same_utterance() -> None:
+    async def scenario() -> None:
+        k = started()
+        first = await k.ask("こんにちは", "", TAIL)
+        assert first.before == ()
+        second = await k.ask("こんにちは", "りんごの", TAIL)
+        third = await k.ask("こんにちは、りんごの", "", TAIL)
+        fourth = await k.ask("こんにちは、りんごの値段は", "", TAIL)
+        bare = [Answer(a.ids, a.probs) for a in (first, second, third)]
+        assert second.before == (bare[0],)
+        assert fourth.before == (bare[2], bare[1])  # 新しい順に 2 つまで。前の前までは連ねない
+        assert (await k.ask("みかんは", "", TAIL)).before == ()  # 前回の続きでない
+        await k.reset()
+        assert (await k.ask("みかんは", "", TAIL)).before == ()  # 次の話に移った
+        k._kill()
+        assert (await k.ask("みかんは", "", TAIL)).before == ()  # 起こし直した
         await k.close()
 
     asyncio.run(scenario())

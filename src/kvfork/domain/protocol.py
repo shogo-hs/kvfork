@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 NONE = "9999"  # 一覧の外の予約番号（「まだ手がかりが無い」などに使う）。一覧の番号は 0000..9998
 MAX_TOP = 3  # Q で読める番号の件数の上限（プログラムの MAX_TOP と同じ）
+MAX_BEFORE = 2  # 返事に添える、同じ話のこれまでの返事の数（merge が 2 位から下を選ぶのに使う）
 MAX_JUDGE = 16  # J で 1 命令に送れる候補の上限（プログラムの MAX_JUDGE と同じ）
 
 
@@ -20,12 +21,14 @@ class Answer:
         probs: ids と同じ並びの確率。
         alt_ids: 2 本目の一覧の番号（2 本目を読ませていなければ空）。
         alt_probs: alt_ids と同じ並びの確率。
+        before: 同じ話のこれまでの返事（新しい順に MAX_BEFORE 個まで。クライアントが添える）。
     """
 
     ids: tuple[str, ...]
     probs: tuple[float, ...]
     alt_ids: tuple[str, ...] = ()
     alt_probs: tuple[float, ...] = ()
+    before: tuple[Answer, ...] = ()
 
 
 def escape(text: str) -> str:
