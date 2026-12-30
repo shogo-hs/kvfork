@@ -82,20 +82,27 @@ def test_limits_match_the_client() -> None:
 
 
 @pytest.mark.parametrize(
-    ("views", "gen", "seqs", "gen_head", "work"),
+    ("views", "gen", "seqs", "recent", "gen_head", "work"),
     [
-        (1, False, ((0, 2, 1),), None, range(2, 7)),
-        (1, True, ((0, 4, 1),), 2, range(4, 9)),
-        (2, False, ((0, 4, 1), (2, 7, 3)), None, range(4, 10)),
-        (2, True, ((0, 6, 1), (2, 9, 3)), 4, range(6, 12)),
+        (1, False, ((0, 2, 1),), None, None, range(2, 7)),
+        (1, True, ((0, 4, 1),), None, 2, range(4, 9)),
+        (2, False, ((0, 5, 1), (2, 8, 3)), 4, None, range(5, 11)),
+        (2, True, ((0, 7, 1), (2, 10, 3)), 4, 5, range(7, 13)),
     ],
 )
 def test_sequences_are_packed_and_the_branches_share_the_work_area(
-    views: int, gen: bool, seqs: tuple[tuple[int, int, int], ...], gen_head: int | None, work: range
+    views: int,
+    gen: bool,
+    seqs: tuple[tuple[int, int, int], ...],
+    recent: int | None,
+    gen_head: int | None,
+    work: range,
 ) -> None:
     lay = program.layout(views, gen)
-    assert (lay.views, lay.gen_head, lay.work) == (seqs, gen_head, work)
+    assert (lay.views, lay.recent, lay.gen_head, lay.work) == (seqs, recent, gen_head, work)
     kept = [s for base, _, live in lay.views for s in (base, live)]
+    if lay.recent is not None:
+        kept.append(lay.recent)
     if lay.gen_head is not None:
         kept += [lay.gen_head, lay.gen_head + 1]
     assert sorted([*kept, *lay.work]) == list(range(lay.n_seq))  # 重ならず、隙間も無い
@@ -491,6 +498,128 @@ def test_a_failed_ask_leaves_only_the_list_in_the_branches(monkeypatch: pytest.M
     with pytest.raises(RuntimeError, match="足りない"):
         f.ask(3, SUFFIX[:-1], SUFFIX[-1])
     assert kv == with_branches(f, before)
+
+
+def test_recent_start_goes_back_to_the_last_sentence_that_is_long_enough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(program, "RECENT", 4)
+    assert program.recent_start("前の話。次の話") == 0  # 残りが 3 字
+    assert program.recent_start("前の話。次の話は") == 4
+    assert program.recent_start("前？次！最後の話です。") == 4  # 発話の終わりの記号では切らない
+    assert program.recent_start("句点の無い文字起こしの長い発話") == 0
+
+
+def talk_fork(
+    monkeypatch: pytest.MonkeyPatch, views: int = 2
+) -> tuple[Any, dict[int, str], list[int]]:
+    """発話が空で、4 字あれば直近の文とみなす Fork。"""
+    f, kv, calls = text_fork(monkeypatch, views)
+    monkeypatch.setattr(program, "RECENT", 4)
+    for v in f._views:
+        v.firsts = (0, 1, 9)
+    f.reset()
+    return f, kv, calls
+
+
+def ask_all(f: Any, top: int = 3) -> list[tuple[str, ...]]:
+    """番号（1 本目で発話の全部・2 本目・1 本目で直近の文だけ）。"""
+    a = parse_answer(f.ask(top, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    return [a.ids, a.alt_ids, a.recent_ids]
+
+
+def plain_numbers(text: str) -> tuple[str, ...]:
+    return tuple(n for n, _ in plain_beam(text + SUFFIX, 3, (0, 1, 9))) if text else ()
+
+
+def test_the_first_list_reads_the_whole_talk_and_the_recent_sentence_in_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, calls = talk_fork(monkeypatch)
+    lists = [kv[v.base] for v in f._views]
+    said = ""
+    # 足す文字、返す答えが読んだ発話（全部・直近の文）、発話を足す decode ごとの行の数（2 本目・1 本目）
+    for text, whole, recent, rows in [
+        ("前の話。", "前の話。", "", [4, 4]),  # 切れ目のあとが短いうちは、いつも全部を読む
+        ("次の", "前の話。次の", "", [2, 2]),
+        ("話は", "前の話。次の", "次の話は", [2, 4]),  # 直近の文を頭から読み、全部は前の答え
+        ("何", "前の話。次の話は何", "次の話は", [1, 3]),  # 読まずにいた分もまとめて足す
+        ("？", "前の話。次の話は何", "次の話は何？", [1, 2]),
+        ("別の質問", "前の話。次の話は何？別の質問", "", [4, 5]),  # 終わった文の答えは返さない
+        ("は", "前の話。次の話は何？別の質問", "別の質問は", [1, 5]),  # 新しい文の頭から
+        ("", "前の話。次の話は何？別の質問は", "別の質問は", [1]),  # 発話が同じでも交代する
+    ]:
+        said += text
+        calls.clear()
+        if text:
+            f.append(text)
+        got = ask_all(f)
+        assert calls[:-3] == rows  # 残りの 3 回は番号の読み
+        want = [lists[0] + whole, lists[1] + said, recent and lists[0] + recent]
+        assert got == [plain_numbers(x) for x in want]
+    assert ask_all(f, 2)[0] == got[0][:2]  # 使い回す答えも件数に合わせる
+    f.reset()
+    f.append("新しい。次の発話")
+    assert ask_all(f) == [plain_numbers(x + "新しい。次の発話") for x in lists] + [()]
+
+
+def test_one_list_always_reads_the_whole_talk(monkeypatch: pytest.MonkeyPatch) -> None:
+    for views in (1, 2):
+        f, kv, calls = talk_fork(monkeypatch, views)
+        for v in f._views[1:]:
+            v.loaded = False  # --views 2 でも、2 本目を読ませるまでは同じ
+        f.append("前の話。次の話は")
+        assert calls == [8]
+        for _ in range(2):
+            assert ask_all(f) == [plain_numbers(kv[0] + "前の話。次の話は"), (), ()]
+
+
+def test_nothing_is_answered_before_a_list_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _, calls = talk_fork(monkeypatch)
+    for v in f._views:
+        v.loaded = False
+    f.append("発話")
+    assert calls == []
+    with pytest.raises(IndexError):  # serve が ERR にして返す
+        ask_all(f)
+
+
+def test_the_total_counts_what_is_not_read_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = talk_fork(monkeypatch)
+    n = len(kv[f._views[0].base])
+    assert f.append("前の話。") == f"n=4\ttotal={n + 4}"
+    assert f.append("次の話は") == f"n=4\ttotal={n + 8}"
+
+
+def test_the_recent_sentence_is_read_again_after_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = talk_fork(monkeypatch)
+    head = kv[f._views[0].base]
+    f.append("前の話。")
+    ask_all(f)
+    f.append("次の話は")
+    decode = f._decode_rows
+
+    def broken(toks: list[int], seq: int, pos: int) -> None:
+        feed(toks[:1], seq, pos)  # 途中まで読んで落ちる
+        raise RuntimeError("文脈が足りない")
+
+    feed, f._feed = f._feed, broken
+    with pytest.raises(RuntimeError, match="足りない"):
+        ask_all(f)
+    f._feed, f._decode_rows = feed, decode
+    assert ask_all(f)[::2] == [plain_numbers(head + "前の話。次の話は"), ()]
+    assert ask_all(f)[2] == plain_numbers(head + "次の話は")
+
+
+def test_judge_leaves_the_recent_sentence_for_the_next_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = talk_fork(monkeypatch)
+    f._judge = lambda head, cands: ([0.5], 1)
+    f.append("前の話。次の話は")
+    ask_all(f)
+    first = ask_all(f)
+    f.judge("頭", ["候補"])
+    assert not set(f._work) & set(kv)
+    assert ask_all(f) == ask_all(f) == first
 
 
 def judge_fork(
