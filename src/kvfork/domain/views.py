@@ -3,6 +3,8 @@
 先読みは一覧の前にある候補ほど上位に出やすい。同じ一覧を逆に並べて番号を振り直した 2 本目も読ませ、
 2 本の確率を 1 本目の番号にそろえて平均すると、並びの偏りを打ち消せる。
 「まだ手がかりが無い」（予約番号）だけは平均せず、2 本がそろって言ったときだけ強く数える。
+予約番号を除いた 1 位が 2 本で同じ行なら、手がかりはあるとみなして予約番号を外す。並びも番号も違う 2 本が、
+手がかりの無いまま同じ行を選ぶことは少ないため。
 """
 
 from collections.abc import Sequence
@@ -71,6 +73,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
 
     2 本目の上位があれば、番号を 1 本目に直して、2 本の確率を平均する（片方にしか出ない番号は、もう片方を 0 とみる）。
     予約番号（9999）は平均ではなく低いほうを使い、片方の一覧で答えが見つかったときに上へ残らないようにする。
+    予約番号を除いた 1 位が 2 本で同じ行なら、予約番号は返さない。
     中身と関係なく出やすい番号（HABIT）は、もう片方の上位に同じ行が無ければ捨てる。一覧に無い番号も捨てる。
 
     Args:
@@ -92,6 +95,9 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
             continue
         probs = [prob for _, prob in found] + [0.0] * (len(views) - len(found))
         score[row] = min(probs) if row == NONE else sum(p / len(views) for p in probs)
+    leaders = [next((row for row in view if row != NONE), None) for view in views]
+    if len(views) > 1 and leaders[0] is not None and leaders[0] == leaders[1]:
+        score.pop(NONE, None)
     return sorted(score.items(), key=lambda kv: -kv[1])[:top]
 
 

@@ -54,8 +54,7 @@ def test_two_views_average_the_reversed_list_into_the_first_numbers() -> None:
         # 2 本目では「りんごの値段」は逆の並びの 0001。1 本目でも 0001 なので (0.6 + 0.8) / 2
         assert got.alt_ids == ("0001", "9999")
         assert [(n, round(p, 6)) for n, p in merge(got, len(ROWS), 3)] == [
-            ("0001", 0.7),
-            ("9999", 0.2),  # 平均ではなく低いほう
+            ("0001", 0.7),  # 2 本とも FAQ の 1 位がこの行なので、9999 は返さない
             ("0000", 0.05),
         ]
         assert (await seen(k)).startswith("PP1")  # 起こしたら 1 本目、2 本目の順に読ませる
