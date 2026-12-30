@@ -70,12 +70,24 @@ def test_merge_of_two_views_averages_on_the_first_numbers() -> None:
 
 
 def test_merge_puts_no_clue_first_only_when_both_views_say_so() -> None:
-    split = Answer(("9999", "0001"), (0.9, 0.1), ("0001", "9999"), (0.7, 0.2))
-    assert merge(split, 3, 3) == [("0001", pytest.approx(0.4)), ("9999", 0.2)]
+    split = Answer(("9999", "0001"), (0.9, 0.1), ("0000", "9999"), (0.7, 0.2))
+    assert merge(split, 3, 3) == [("0002", 0.35), ("9999", 0.2), ("0001", 0.05)]
     one_sided = Answer(("9999",), (0.9,), ("0001",), (0.6,))
     assert merge(one_sided, 3, 3) == [("0001", 0.3), ("9999", 0.0)]
-    agreed = Answer(("9999", "0001"), (0.8, 0.2), ("9999", "0001"), (0.6, 0.4))
+    agreed = Answer(("9999", "0001"), (0.8, 0.2), ("9999", "0000"), (0.6, 0.4))
     assert merge(agreed, 3, 1) == [("9999", 0.6)]
+
+
+def test_merge_drops_no_clue_when_both_views_lead_with_the_same_row() -> None:
+    # 3 行の一覧: 2 本目の 0002 は 1 本目の 0000
+    same = Answer(("9999", "0000", "0001"), (0.6, 0.2, 0.1), ("9999", "0002"), (0.5, 0.4))
+    assert merge(same, 3, 3) == [("0000", pytest.approx(0.3)), ("0001", 0.05)]
+    # 同じ行が 2 本の上位にあっても、片方で 1 位でなければ残す
+    second = Answer(("9999", "0001", "0000"), (0.6, 0.2, 0.1), ("9999", "0002"), (0.5, 0.4))
+    assert merge(second, 3, 1) == [("9999", 0.5)]
+    # 一覧が 1 本なら比べる相手が無く、どちらにも行が無ければ一致とみなさない
+    assert merge(Answer(("9999", "0000"), (0.6, 0.2)), 3, 1) == [("9999", 0.6)]
+    assert merge(Answer(("9999",), (0.9,), ("9999",), (0.8,)), 3, 3) == [("9999", 0.8)]
 
 
 def test_merge_drops_the_habit_number_that_only_one_view_supports() -> None:
