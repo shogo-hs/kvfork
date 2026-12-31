@@ -172,8 +172,14 @@ def test_ask_rejects_too_many_answers_and_an_empty_ending(monkeypatch: pytest.Mo
 
 def test_first_digits_come_from_the_numbers_at_the_head_of_the_lines() -> None:
     text = "指示 2026 年\n12345 番地\n0000 住所\n0001 料金\n1699 解約\n9999 （まだ）\n# 発話\n「"
-    assert program.first_digits(text) == (0, 1, 9)
-    assert program.first_digits("番号の無い文") == ()
+    assert program.first_digits(text) == ((0,), {1: "1699", 9: "9999"})
+    assert program.first_digits(text + "\n1000 返品") == ((0, 1), {9: "9999"})
+    assert program.first_digits(text + "\n9999 （同じ番号）") == ((0,), {1: "1699", 9: "9999"})
+    assert program.first_digits("番号の無い文") == ((), {})
+
+
+def test_a_short_list_keeps_branches_when_every_number_stands_alone() -> None:
+    assert program.first_digits("0000 住所\n9999 （まだ）") == ((0, 9), {})
 
 
 EOG = 999
@@ -391,6 +397,37 @@ def test_two_lists_may_have_different_first_digits(monkeypatch: pytest.MonkeyPat
         assert list(ids) == [n for n, _ in plain_beam(before[v.live] + SUFFIX, 3, v.firsts)]
 
 
+@pytest.mark.parametrize("top", [1, 2, 3])
+@pytest.mark.parametrize("nine", [-20.0, -2.0, 0.0])  # 1 桁目が 9 の対数確率
+def test_a_number_decided_by_its_first_digit_gets_no_branch(
+    monkeypatch: pytest.MonkeyPatch, top: int, nine: float
+) -> None:
+    def logps(text: str, original: Any = _logps) -> Any:
+        found = original(text)
+        if text.endswith(SUFFIX[-1]):
+            found[9] = nine
+        return found
+
+    monkeypatch.setitem(globals(), "_logps", logps)
+    f, kv, calls = text_fork(monkeypatch, 2)
+    for v in f._views:
+        v.firsts, v.lone = (0, 1), {9: NONE}
+    before = dict(kv)
+    reply = f.ask(top, SUFFIX[:-1], SUFFIX[-1]).split("\t")
+    answer = parse_answer(reply)
+    assert "at_once=1" in reply
+    assert calls[0] == (len(SUFFIX) + 1) * 2 * 2  # 9 の枝は読まない
+    got = [(answer.ids, answer.probs), (answer.alt_ids, answer.alt_probs)]
+    for (ids, probs), v in zip(got, f._views, strict=True):
+        text = before[v.live] + SUFFIX
+        # 9999 の確率は 1 桁目の 9 の確率のまま。件数は 9999 も入れて top 件まで
+        found = [*plain_beam(text, top, (0, 1)), (NONE, nine)]
+        want = sorted(found, key=lambda x: -x[1])[:top]
+        assert list(ids) == [n for n, _ in want]
+        assert probs == pytest.approx([math.exp(lp) for _, lp in want], abs=1e-6)
+    assert kv == with_branches(f, before)
+
+
 @pytest.mark.parametrize("failing", [1, 2, 3])
 def test_ask_reads_in_order_when_the_branches_do_not_fit(
     monkeypatch: pytest.MonkeyPatch, failing: int
@@ -480,7 +517,7 @@ def test_a_new_second_list_replaces_the_one_in_the_branches(
         feed(toks, seq, pos)
 
     f._feed = fresh_feed
-    text = "別の長い一覧\n0000 住所\n1000 料金\n9999 （まだ）\n"
+    text = "別の長い一覧\n0000 住所\n0001 返品\n1000 料金\n1001 解約\n9000 予約\n9999 （まだ）\n"
     f.load_alt(text)
     assert not set(alt.branches) & set(kv)  # 前の一覧を残さない（文脈を占める）
     answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
@@ -561,6 +598,26 @@ def test_the_first_list_reads_the_whole_talk_and_the_recent_sentence_in_turns(
     f.reset()
     f.append("新しい。次の発話")
     assert ask_all(f) == [plain_numbers(x + "新しい。次の発話") for x in lists] + [()]
+
+
+def test_reading_in_turns_keeps_the_number_that_gets_no_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = talk_fork(monkeypatch)
+    lists = [kv[v.base] for v in f._views]
+    for v in f._views:
+        v.firsts, v.lone = (0, 1), {9: NONE}
+
+    def numbers(text: str) -> tuple[str, ...]:
+        text += SUFFIX
+        found = [*plain_beam(text, 3, (0, 1)), (NONE, _logps(text)[9])]
+        return tuple(n for n, _ in sorted(found, key=lambda x: -x[1])[:3])
+
+    said = "前の話。次の話は"
+    f.append(said)
+    whole, second = numbers(lists[0] + said), numbers(lists[1] + said)
+    assert ask_all(f) == [whole, second, ()]
+    assert ask_all(f) == [whole, second, numbers(lists[0] + "次の話は")]
 
 
 def test_one_list_always_reads_the_whole_talk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -782,5 +839,5 @@ def test_loading_a_list_remembers_its_first_digits(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(program.lc, "llama_memory_clear", lambda _m, _d: None, raising=False)
     f._tokenize = lambda text, special: list(text)
     f._feed = lambda toks, seq, pos: None
-    f.load("一覧\n0000 住所\n9999 （まだ）\n")
-    assert f._views[0].firsts == (0, 9)
+    f.load("一覧\n0000 住所\n0001 料金\n9999 （まだ）\n")
+    assert (f._views[0].firsts, f._views[0].lone) == ((0,), {9: NONE})

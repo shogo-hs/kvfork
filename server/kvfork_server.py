@@ -70,7 +70,7 @@ import re
 import sys
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import llama_cpp as lc  # type: ignore[import-not-found]
 import numpy as np
@@ -97,7 +97,8 @@ class View:
         n_base: 一覧までのトークン数。
         n_live: 発話まで足したトークン数。
         loaded: 一覧を読んだか。
-        firsts: 一覧の番号の 1 桁目に出る数字。
+        firsts: 一覧の番号の 1 桁目に出る数字のうち、枝を分けて 2 桁目から先を読むもの。
+        lone: 1 桁目だけで 1 つに決まる番号（1 桁目の数字 → 番号）。枝では読まない。
         ready: 枝がどれも一覧だけを読んだ状態か（偽なら、次の Q の前に一覧の系列から丸ごと写す）。
     """
 
@@ -108,6 +109,7 @@ class View:
     n_live: int = 0
     loaded: bool = False
     firsts: tuple[int, ...] = ()
+    lone: dict[int, str] = field(default_factory=dict)
     ready: bool = False
 
     @property
@@ -213,17 +215,26 @@ def unescape(text: str) -> str:
     return "".join(out)
 
 
-def first_digits(text: str) -> tuple[int, ...]:
-    """一覧の行の頭にある番号から、1 桁目に出る数字を集める。
+def first_digits(text: str) -> tuple[tuple[int, ...], dict[int, str]]:
+    """一覧の行の頭にある番号の 1 桁目を、枝を分けて読むものと、それだけで番号が 1 つに決まるものに分ける。
+
+    1,700 件の一覧なら、0 と 1 は枝を分けて読み、9 は予約番号 9999 に決まる。どの数字でも 1 つに決まる短い一覧では、
+    読む枝が無くならないように、全部を枝で読む。
 
     Args:
         text: 会話の書式つきの、一覧までの先頭部分。
 
     Returns:
-        1 桁目に出る数字（小さい順、重なりなし）。
+        枝を分けて読む 1 桁目の数字（小さい順）と、1 つに決まる 1 桁目の数字 → その番号。
     """
-    found = re.findall(rf"^([0-9])[0-9]{{{DIGITS - 1}}}(?![0-9])", text, re.MULTILINE)
-    return tuple(sorted({int(d) for d in found}))
+    numbers = set(re.findall(rf"^([0-9]{{{DIGITS}}})(?![0-9])", text, re.MULTILINE))
+    by_first: dict[int, list[str]] = {}
+    for number in sorted(numbers):
+        by_first.setdefault(int(number[0]), []).append(number)
+    lone = {d: found[0] for d, found in by_first.items() if len(found) == 1}
+    if len(lone) == len(by_first):
+        lone = {}
+    return tuple(d for d in by_first if d not in lone), lone
 
 
 def recent_start(text: str) -> int:
@@ -448,7 +459,8 @@ class Fork:
     def _load_view(self, v: View, text: str) -> int:
         tokens = self._tokenize(text, special=True)
         self._feed(tokens, v.base, 0)
-        v.n_base, v.loaded, v.firsts = len(tokens), True, first_digits(text)
+        v.n_base, v.loaded = len(tokens), True
+        v.firsts, v.lone = first_digits(text)
         return len(tokens)
 
     def _loaded(self) -> list[View]:
@@ -642,7 +654,8 @@ class Fork:
         """1 桁目に出る数字ごとに枝を分け、締めくくりと 1 桁目を 1 回の decode で読ませて、2 桁目から探す。
 
         行が少ないうちは、decode の時間は行の数より回数で決まるので、順に読むより回数の少ないこの形のほうが速い。一覧に無い数字で
-        始まる番号は候補に入らない（返しても、使う側が捨てる番号）。
+        始まる番号は候補に入らない（返しても、使う側が捨てる番号）。1 桁目だけで 1 つに決まる番号（v.lone）は、1 桁目の
+        確率をそのまま番号の確率とし、枝を分けない。
 
         Args:
             views: 読んだ一覧。
@@ -670,11 +683,13 @@ class Fork:
                 out += [False] * (n - 2) + [i == 0, True]
         self._decode_rows(tokens, rows, at, out)
         beams, seqs, logps = [], [], []
+        lone: list[list[Beam]] = []
         row = 0
         for v in views:
             root = self._digit_logps(row + n - 2)
-            if int(root.argmax()) not in v.firsts:
+            if int(root.argmax()) not in (*v.firsts, *v.lone):
                 return None
+            lone.append([Beam(number, root[d]) for d, number in v.lone.items()])
             ranked = sorted(((root[d], i, d) for i, d in enumerate(v.firsts)), reverse=True)
             for _, i, _ in ranked[top:]:
                 self._rewind(v, v.first + i)
@@ -685,7 +700,11 @@ class Fork:
             row += n * len(v.firsts)
         read_at = time.perf_counter()
         pos = [v.n_live + n - 1 for v in views]
-        return self._search(views, top, beams, seqs, logps, pos), read_at
+        found = self._search(views, top, beams, seqs, logps, pos)
+        merged = [
+            sorted(a + b, key=lambda x: -x.logp)[:top] for a, b in zip(found, lone, strict=True)
+        ]
+        return merged, read_at
 
     def _decode_rows(
         self, tokens: list[int], seqs: list[int], pos: list[int], out: list[bool] | None = None
