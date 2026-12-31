@@ -7,7 +7,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
   ビーム探索で読む。--views 2 のときは、並びを変えた 2 本目の一覧も持ち、2 本を同じ batch で読む。
   2 本とも発話の全部を読むので、話が次の質問に移っても、終わった質問の行を選び続けることがある。そこで発話に文の
   切れ目があれば、1 本目の一覧では「発話の全部」と「直近の文だけ」を Q ごとに交代で読み、読まなかったほうは 1 つ前の
-  Q の答えを使い回す（1 回に読む量を増やさずに、3 つの答えを返す）。
+  Q の答えを使い回す（1 回に読む量を増やさずに、3 つの答えを返す）。発話の続きは、どの系列にも 1 回の decode で足す。
 - 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
   トークンが「はい」である確率を読む。終わったら捨てる。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
@@ -330,12 +330,12 @@ class Fork:
     def _forget(self) -> None:
         """発話と、使い回す答えを忘れる。"""
         self._said = ""  # 足した発話
-        self._late: list[int] = []  # 1 本目の発話の系列に、まだ読ませていないトークン
-        self._start = self._end = 0  # 直近の文の系列に読ませた、発話の範囲
+        self._start = 0  # 直近の文の系列に読ませた文の、発話の中での始まり（読ませていなければ 0）
         self._n_recent = 0  # 直近の文の系列のトークン数（一覧も含む）
         # 1 本目の一覧で、発話の全部を読んだ答えと、直近の文だけを読んだ答え
         self._whole: list[Beam] = []
         self._part: list[Beam] = []
+        self._part_start = 0  # _part が読んだ文の、発話の中での始まり
         self._part_last = False  # 直前の Q で読んだのは、直近の文だけのほうか
 
     def _single(self, text: str) -> int:
@@ -366,6 +366,23 @@ class Fork:
             b.n_tokens = len(part)
             if lc.llama_decode(self._ctx, b) != 0:
                 raise RuntimeError("読ませるのに失敗しました（文脈が足りない可能性）")
+
+    def _feed_all(self, tokens: list[int], heads: list[tuple[int, int]]) -> None:
+        """同じトークンを、いくつかの系列に 1 回の decode でまとめて読ませる（batch に入らなければ分ける）。
+
+        Args:
+            tokens: 読ませるトークン。
+            heads: 系列と、読ませ始める位置の組。
+        """
+        size = N_BATCH // max(len(heads), 1)
+        for start in range(0, len(tokens) if heads else 0, size):
+            part = tokens[start : start + size]
+            self._decode_rows(
+                part * len(heads),
+                [seq for seq, _ in heads for _ in part],
+                [pos + start + i for _, pos in heads for i in range(len(part))],
+                [i == len(part) - 1 for _ in heads for i in range(len(part))],
+            )
 
     def _logits(self, row: int) -> np.ndarray:
         ptr = lc.llama_get_logits_ith(self._ctx, row)
@@ -454,9 +471,9 @@ class Fork:
         return f"total={self._views[0].n_live}"
 
     def append(self, text: str) -> str:
-        """発話の末尾に文字を足す（読んだ一覧すべて）。
+        """発話の末尾に文字を足す（読んだ一覧すべてと、読ませてあれば直近の文の系列）。
 
-        文の切れ目のある発話では、1 本目の一覧の分は、読む番が来た Q でまとめて読ませる（_take_turn）。
+        どの系列にも同じトークンを足すので、1 回の decode にまとめる。読む時間は、行の数より decode の回数で決まるため。
 
         Args:
             text: 足す文字。
@@ -466,29 +483,26 @@ class Fork:
         """
         tokens = self._tokenize(text, special=False)
         self._said += text
-        self._late += tokens
-        for v in self._loaded()[1:]:
-            self._feed(tokens, v.live, v.n_live)
+        views = self._loaded()
+        heads = [(v.live, v.n_live) for v in views]
+        start = self._recent_start()
+        in_step = start > 0 and start == self._start
+        if in_step and self._recent is not None:
+            heads.append((self._recent, self._n_recent))
+        self._start = 0  # 読ませている途中で失敗したら、直近の文は次に作り直す
+        self._feed_all(tokens, heads)
+        for v in views:
             v.n_live += len(tokens)
-        if not self._recent_start():
-            self._catch_up()
-        return f"n={len(tokens)}\ttotal={self._views[0].n_live + len(self._late)}"
+        if in_step:
+            self._start, self._n_recent = start, self._n_recent + len(tokens)
+        return f"n={len(tokens)}\ttotal={self._views[0].n_live}"
 
     def _recent_start(self) -> int:
         """直近の文が始まる位置（切れ目が無いか、一覧を 1 本しか読んでいなければ 0）。"""
         return recent_start(self._said) if len(self._loaded()) > 1 else 0
 
-    def _catch_up(self) -> None:
-        """1 本目の発話の系列に、まだ読ませていない分を読ませる。"""
-        v = self._views[0]
-        if not self._late or not v.loaded:
-            return
-        self._feed(self._late, v.live, v.n_live)
-        v.n_live += len(self._late)
-        self._late = []
-
     def _take_turn(self) -> View:
-        """1 本目の一覧で、この Q に読む発話の系列を決め、足りない分を読ませる。
+        """1 本目の一覧で、この Q に読む発話の系列を決める（直近の文が替わっていれば、頭から読ませる）。
 
         文の切れ目があれば、発話の全部と直近の文だけを交代にする。全部を読んだ答えがまだ無ければ、全部を先に読む。
 
@@ -496,21 +510,19 @@ class Fork:
             読む系列を発話の系列に入れた、1 本目の一覧。
         """
         v, start = self._views[0], self._recent_start()
-        if start != self._start:
-            self._part = []  # 終わった文の答えは使い回さない
+        if start != self._part_start:
+            self._part, self._part_start = [], start  # 終わった文の答えは使い回さない
         self._part_last = bool(start and self._whole and not self._part_last)
         if not self._part_last or self._recent is None:
-            self._catch_up()
             return v
         v = replace(v, live=self._recent, n_live=self._n_recent)
         if start != self._start:  # 系列の途中だけを消せないモデルがあるので、一覧の系列から作り直す
             self._reset_view(v)
-            self._end = start
-        self._start = 0  # 読ませている途中で失敗したら、次に作り直す
-        tokens = self._tokenize(self._said[self._end :], special=False)
-        self._feed(tokens, v.live, v.n_live)
-        v.n_live += len(tokens)
-        self._start, self._end, self._n_recent = start, len(self._said), v.n_live
+            self._start = 0  # 読ませている途中で失敗したら、次に作り直す
+            tokens = self._tokenize(self._said[start:], special=False)
+            self._feed(tokens, v.live, v.n_live)
+            v.n_live += len(tokens)
+            self._start, self._n_recent = start, v.n_live
         return v
 
     def ask(self, top: int, plain: str, tail: str) -> str:

@@ -538,16 +538,16 @@ def test_the_first_list_reads_the_whole_talk_and_the_recent_sentence_in_turns(
     f, kv, calls = talk_fork(monkeypatch)
     lists = [kv[v.base] for v in f._views]
     said = ""
-    # 足す文字、返す答えが読んだ発話（全部・直近の文）、発話を足す decode ごとの行の数（2 本目・1 本目）
+    # 足す文字、返す答えが読んだ発話（全部・直近の文）、発話を足す decode ごとの行の数
     for text, whole, recent, rows in [
-        ("前の話。", "前の話。", "", [4, 4]),  # 切れ目のあとが短いうちは、いつも全部を読む
-        ("次の", "前の話。次の", "", [2, 2]),
-        ("話は", "前の話。次の", "次の話は", [2, 4]),  # 直近の文を頭から読み、全部は前の答え
-        ("何", "前の話。次の話は何", "次の話は", [1, 3]),  # 読まずにいた分もまとめて足す
-        ("？", "前の話。次の話は何", "次の話は何？", [1, 2]),
-        ("別の質問", "前の話。次の話は何？別の質問", "", [4, 5]),  # 終わった文の答えは返さない
-        ("は", "前の話。次の話は何？別の質問", "別の質問は", [1, 5]),  # 新しい文の頭から
-        ("", "前の話。次の話は何？別の質問は", "別の質問は", [1]),  # 発話が同じでも交代する
+        ("前の話。", "前の話。", "", [8]),  # 切れ目のあとが短いうちは、いつも全部を読む
+        ("次の", "前の話。次の", "", [4]),  # 2 本に 1 回で足す
+        ("話は", "前の話。次の", "次の話は", [4, 4]),  # 直近の文を頭から読み、全部は前の答え
+        ("何", "前の話。次の話は何", "次の話は", [3]),  # 直近の文の系列にも一緒に足す
+        ("？", "前の話。次の話は何", "次の話は何？", [3]),
+        ("別の質問", "前の話。次の話は何？別の質問", "", [8]),  # 終わった文の答えは返さない
+        ("は", "前の話。次の話は何？別の質問", "別の質問は", [2, 5]),  # 新しい文の頭から
+        ("", "前の話。次の話は何？別の質問は", "別の質問は", []),  # 発話が同じでも交代する
     ]:
         said += text
         calls.clear()
@@ -584,7 +584,17 @@ def test_nothing_is_answered_before_a_list_is_loaded(monkeypatch: pytest.MonkeyP
         ask_all(f)
 
 
-def test_the_total_counts_what_is_not_read_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_long_addition_is_split_to_fit_in_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, calls = talk_fork(monkeypatch)
+    monkeypatch.setattr(program, "N_BATCH", 7)
+    before = [kv[v.live] for v in f._views]
+    f.append("今日の天気は")
+    assert calls == [6, 6]  # 2 本に 3 字ずつ
+    assert [kv[v.live] for v in f._views] == [x + "今日の天気は" for x in before]
+    assert [v.n_live for v in f._views] == [len(x) + 6 for x in before]
+
+
+def test_the_total_counts_the_list_and_the_talk(monkeypatch: pytest.MonkeyPatch) -> None:
     f, kv, _ = talk_fork(monkeypatch)
     n = len(kv[f._views[0].base])
     assert f.append("前の話。") == f"n=4\ttotal={n + 4}"
