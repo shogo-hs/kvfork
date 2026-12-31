@@ -28,6 +28,20 @@ def test_parse_answer_reads_one_or_two_views() -> None:
     assert two.alt_ids == ("0002", "0000") and two.alt_probs == (0.7, 0.3)
 
 
+def test_parse_answer_reads_the_recent_sentence_alone() -> None:
+    fields = [
+        "0001",
+        "1.0",
+        "alt_ids=0002",
+        "alt_p=0.7",
+        "recent_ids=0003,0001",
+        "recent_p=0.6,0.2",
+    ]
+    assert parse_answer(fields) == Answer(
+        ("0001",), (1.0,), ("0002",), (0.7,), ("0003", "0001"), (0.6, 0.2)
+    )
+
+
 def test_parse_answer_rejects_a_broken_reply() -> None:
     with pytest.raises(ValueError, match="形"):
         parse_answer(["0001"])
@@ -132,3 +146,35 @@ def test_merge_reads_both_views_of_a_recent_answer() -> None:
     old = Answer(("0001",), (0.4,), ("0000",), (0.8,))  # 2 本目の 0000 は 1 本目の 0002
     now = Answer(("0000",), (0.6,), ("0002",), (0.6,), before=(old,))
     assert merge(now, 3, 3) == [("0000", 0.6), ("0002", 0.2), ("0001", 0.1)]
+
+
+def test_merge_averages_the_recent_sentence_with_both_views() -> None:
+    # 5 行の一覧: 2 本目の 0004 は 1 本目の 0000
+    old_topic = (("0000", "0001"), (0.5, 0.25), ("0004",), (0.5,))
+    assert merge(Answer(*old_topic), 5, 1) == [("0000", 0.5)]
+    got = merge(Answer(*old_topic, ("0001", "0002"), (0.89, 0.06)), 5, 3)
+    assert [row for row, _ in got] == ["0001", "0000", "0002"]
+    assert [prob for _, prob in got] == pytest.approx([0.38, 1 / 3, 0.02])
+
+
+def test_merge_asks_only_the_full_talk_whether_there_is_a_clue() -> None:
+    both = (("9999", "0000"), (0.6, 0.3), ("9999", "0001"), (0.5, 0.3))
+    # 直近の文だけの読みの 9999 が高くても低くても、2 本の低いほうを使う
+    for ids, probs in [(("9999",), (0.9,)), (("9999",), (0.1,)), (("0002",), (0.9,))]:
+        assert ("9999", 0.5) in merge(Answer(*both, ids, probs), 5, 3)
+    # 1 位の行がそろったかも、2 本だけで見る
+    assert merge(Answer(*both, ("0000",), (0.9,)), 5, 1) == [("9999", 0.5)]
+
+
+def test_merge_needs_both_views_to_add_the_recent_sentence() -> None:
+    recent = (("0002",), (0.9,))
+    assert merge(Answer(("0000",), (0.6,), (), (), *recent), 5, 3) == [("0000", 0.6)]
+    assert merge(Answer((), (), ("0000",), (0.6,), *recent), 5, 3) == [("0004", 0.3)]
+
+
+def test_merge_drops_the_habit_number_of_the_same_list_read_twice() -> None:
+    # 1,100 行の一覧: 1 本目と直近の文は同じ番号なので、両方が 0999 を挙げても支えにならない
+    same = Answer(("0999", "0005"), (0.6, 0.3), ("9999",), (0.1,), ("0999",), (0.6,))
+    assert merge(same, 1100, 3) == [("0005", pytest.approx(0.1)), ("9999", 0.0)]
+    backed = Answer(("0999",), (0.6,), ("0100",), (0.3,), ("0005",), (0.3,))
+    assert [row for row, _ in merge(backed, 1100, 1)] == ["0999"]

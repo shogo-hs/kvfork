@@ -5,6 +5,9 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 - 先読み: 一覧（候補に 4 桁の番号を振ったもの）までの先頭部分を一覧の系列に読ませ、発話はそのコピー（発話の系列）に
   足し続け、候補を読むときだけ別の系列に枝分かれさせて、読み終えたら捨てる。番号は書き出させず、桁ごとの確率を
   ビーム探索で読む。--views 2 のときは、並びを変えた 2 本目の一覧も持ち、2 本を同じ batch で読む。
+  2 本とも発話の全部を読むので、話が次の質問に移っても、終わった質問の行を選び続けることがある。そこで発話に文の
+  切れ目があれば、1 本目の一覧では「発話の全部」と「直近の文だけ」を Q ごとに交代で読み、読まなかったほうは 1 つ前の
+  Q の答えを使い回す（1 回に読む量を増やさずに、3 つの答えを返す）。
 - 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
   トークンが「はい」である確率を読む。終わったら捨てる。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
@@ -20,6 +23,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
 系列の番号は、機能ごとに必要な分だけを、次の順に詰めて決める（layout）。
 
     一覧            2 本ずつ  一覧までと、発話（--views 2 なら 4 本）
+    直近の文        1 本      1 本目の一覧と、直近の文（--views 2 のときだけ）
     書き出し        2 本      頭と続き（--gen のときだけ）
     作業場所        5 本      番号の枝（一覧ごとに MAX_TOP 本）と、判定の頭と候補が、順番に使う（--views 2 なら 6 本）
 
@@ -32,7 +36,8 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
                         一覧までの先頭部分）。2 本目の一覧と書き出しの系列も消える。Q が答える番号は、
                         予約番号（9999 など）も含めて、どれも行の頭に書く
     P1 <文>             2 本目の一覧（1 本目の並びを変えたもの）を 2 本目の系列に読む（--views 2 のときだけ。P のあとに送る）。
-                        読んだあとは R・A が両方の一覧に効き、Q は 2 本目の上位を alt_ids・alt_p に足して返す
+                        読んだあとは R・A が両方の一覧に効き、Q は 2 本目の上位を alt_ids・alt_p に足して返す。
+                        発話に文の切れ目があれば、直近の文だけを読んだ上位も recent_ids・recent_p に足す
     R                   発話を空にする（発話の系列を一覧の系列から作り直す）
     A <文>              発話の末尾に <文> を足す（ただの文字として読む）
     Q <件数> <文>[タブ<締めくくり>]
@@ -65,7 +70,7 @@ import re
 import sys
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import llama_cpp as lc  # type: ignore[import-not-found]
 import numpy as np
@@ -77,6 +82,7 @@ JUDGE_AT_ONCE = 4  # まとめて読む判定の候補の数（増やすと、�
 DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
 AT_ONCE_ROWS = 100  # Q をまとめて読むときの、一覧 1 本の行の上限（27B で測ると、このあたりから順に読むほうが速い）
+RECENT = 40  # 直近の文として読ませる最低の文字数（短い結びの文だけにならないようにする）
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
 
 
@@ -129,21 +135,23 @@ class Layout:
 
     Attributes:
         views: 一覧ごとの (一覧の系列, 番号の枝の先頭, 発話の系列)。枝は work の中。
+        recent: 直近の文だけを読む発話の系列（1 本目の一覧のあとに足す）。一覧が 1 本なら None。
         gen_head: 書き出しの頭の系列（続きはその次）。--gen でなければ None。
         work: 番号の枝と判定が、順番に使う系列。
         n_seq: 使う系列の数（文脈に確保する系列の数）。
     """
 
     views: tuple[tuple[int, int, int], ...]
+    recent: int | None
     gen_head: int | None
     work: range
     n_seq: int
 
 
 def layout(views: int, gen: bool) -> Layout:
-    """系列の番号を、一覧と発話 → 書き出し → 作業場所の順に詰めて決める。
+    """系列の番号を、一覧と発話 → 直近の文 → 書き出し → 作業場所の順に詰めて決める。
 
-    書き出しと 2 本目の一覧は、使うときだけ足す（系列ごとにメモリを使うため）。作業場所は、番号の枝と判定の
+    書き出し・2 本目の一覧・直近の文は、使うときだけ足す（系列ごとにメモリを使うため）。作業場所は、番号の枝と判定の
     多いほうが入る本数にする。
 
     Args:
@@ -158,11 +166,13 @@ def layout(views: int, gen: bool) -> Layout:
     """
     if views not in (1, 2):
         raise ValueError("一覧は 1 本か 2 本")
-    gen_head = 2 * views if gen else None
-    start = 2 * views + (2 if gen else 0)
+    recent = 2 * views if views == 2 else None
+    kept = 2 * views + (recent is not None)
+    gen_head = kept if gen else None
+    start = kept + (2 if gen else 0)
     work = range(start, start + max(views * MAX_TOP, 1 + JUDGE_AT_ONCE))
     lists = tuple((2 * k, start + k * MAX_TOP, 2 * k + 1) for k in range(views))
-    return Layout(lists, gen_head, work, work.stop)
+    return Layout(lists, recent, gen_head, work, work.stop)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -214,6 +224,19 @@ def first_digits(text: str) -> tuple[int, ...]:
     """
     found = re.findall(rf"^([0-9])[0-9]{{{DIGITS - 1}}}(?![0-9])", text, re.MULTILINE)
     return tuple(sorted({int(d) for d in found}))
+
+
+def recent_start(text: str) -> int:
+    """発話のうち、直近の文が始まる位置を決める。
+
+    Args:
+        text: 発話の全部。
+
+    Returns:
+        文の終わりの記号のすぐ後ろのうち、残りが RECENT 字以上になる、いちばん後ろの位置。無ければ 0。
+    """
+    ends = (m.end() for m in re.finditer(r"[。？！?!]", text))
+    return max((end for end in ends if len(text) - end >= RECENT), default=0)
 
 
 def plan_seqs(
@@ -294,6 +317,8 @@ class Fork:
     def _init_state(self, lay: Layout) -> None:
         """系列の割り当てと、命令の間で持ち越す状態を用意する（モデルに触れない）。"""
         self._views = [View(*v) for v in lay.views]
+        self._recent = lay.recent
+        self._forget()
         self._gen_head = lay.gen_head
         self._work = lay.work
         self._head = ""  # 書き出しの頭の系列に読ませた頭
@@ -301,6 +326,17 @@ class Fork:
         # 書き出しの途中（位置・次のトークン・作った数・上限）
         self._gen: dict[str, int] | None = None
         self._out = b""
+
+    def _forget(self) -> None:
+        """発話と、使い回す答えを忘れる。"""
+        self._said = ""  # 足した発話
+        self._late: list[int] = []  # 1 本目の発話の系列に、まだ読ませていないトークン
+        self._start = self._end = 0  # 直近の文の系列に読ませた、発話の範囲
+        self._n_recent = 0  # 直近の文の系列のトークン数（一覧も含む）
+        # 1 本目の一覧で、発話の全部を読んだ答えと、直近の文だけを読んだ答え
+        self._whole: list[Beam] = []
+        self._part: list[Beam] = []
+        self._part_last = False  # 直前の Q で読んだのは、直近の文だけのほうか
 
     def _single(self, text: str) -> int:
         tokens = self._tokenize(text, special=False)
@@ -414,10 +450,13 @@ class Fork:
         """
         for v in self._loaded():
             self._reset_view(v)
+        self._forget()
         return f"total={self._views[0].n_live}"
 
     def append(self, text: str) -> str:
         """発話の末尾に文字を足す（読んだ一覧すべて）。
+
+        文の切れ目のある発話では、1 本目の一覧の分は、読む番が来た Q でまとめて読ませる（_take_turn）。
 
         Args:
             text: 足す文字。
@@ -426,13 +465,58 @@ class Fork:
             返事の本文。
         """
         tokens = self._tokenize(text, special=False)
-        for v in self._loaded():
+        self._said += text
+        self._late += tokens
+        for v in self._loaded()[1:]:
             self._feed(tokens, v.live, v.n_live)
             v.n_live += len(tokens)
-        return f"n={len(tokens)}\ttotal={self._views[0].n_live}"
+        if not self._recent_start():
+            self._catch_up()
+        return f"n={len(tokens)}\ttotal={self._views[0].n_live + len(self._late)}"
+
+    def _recent_start(self) -> int:
+        """直近の文が始まる位置（切れ目が無いか、一覧を 1 本しか読んでいなければ 0）。"""
+        return recent_start(self._said) if len(self._loaded()) > 1 else 0
+
+    def _catch_up(self) -> None:
+        """1 本目の発話の系列に、まだ読ませていない分を読ませる。"""
+        v = self._views[0]
+        if not self._late or not v.loaded:
+            return
+        self._feed(self._late, v.live, v.n_live)
+        v.n_live += len(self._late)
+        self._late = []
+
+    def _take_turn(self) -> View:
+        """1 本目の一覧で、この Q に読む発話の系列を決め、足りない分を読ませる。
+
+        文の切れ目があれば、発話の全部と直近の文だけを交代にする。全部を読んだ答えがまだ無ければ、全部を先に読む。
+
+        Returns:
+            読む系列を発話の系列に入れた、1 本目の一覧。
+        """
+        v, start = self._views[0], self._recent_start()
+        if start != self._start:
+            self._part = []  # 終わった文の答えは使い回さない
+        self._part_last = bool(start and self._whole and not self._part_last)
+        if not self._part_last or self._recent is None:
+            self._catch_up()
+            return v
+        v = replace(v, live=self._recent, n_live=self._n_recent)
+        if start != self._start:  # 系列の途中だけを消せないモデルがあるので、一覧の系列から作り直す
+            self._reset_view(v)
+            self._end = start
+        self._start = 0  # 読ませている途中で失敗したら、次に作り直す
+        tokens = self._tokenize(self._said[self._end :], special=False)
+        self._feed(tokens, v.live, v.n_live)
+        v.n_live += len(tokens)
+        self._start, self._end, self._n_recent = start, len(self._said), v.n_live
+        return v
 
     def ask(self, top: int, plain: str, tail: str) -> str:
         """発話までの状態を枝分かれさせ、番号の上位と確率を読む（2 本目の一覧があれば、同じ batch で 2 本とも読む）。
+
+        1 本目の一覧で、発話の全部と直近の文だけのどちらを読むかは _take_turn が決め、読まなかったほうは前の Q の答えを返す。
 
         Args:
             top: 返す件数（1〜MAX_TOP）。
@@ -440,7 +524,8 @@ class Fork:
             tail: 特殊トークンを解釈して読ませる締めくくり。
 
         Returns:
-            返事の本文（番号のカンマ区切り、確率のカンマ区切り、内訳。2 本目があれば alt_ids・alt_p）。
+            返事の本文（番号のカンマ区切り、確率のカンマ区切り、内訳。2 本目があれば alt_ids・alt_p、直近の文だけを
+            読んだ答えがあれば recent_ids・recent_p）。
 
         Raises:
             ValueError: 件数が範囲外か、読ませる文字が空の場合。
@@ -453,6 +538,8 @@ class Fork:
         started = time.perf_counter()
         views = self._loaded()
         self._fill_branches(views)
+        if views:
+            views[0] = self._take_turn()
         try:
             try:
                 at_once = self._ask_at_once(views, top, suffix)
@@ -464,16 +551,24 @@ class Fork:
             read_ms, out_ms = (read_at - started) * 1000, (time.perf_counter() - read_at) * 1000
         finally:  # 失敗しても枝に発話を残さない（残すと文脈を占めて、次の発話や判定まで落ちる）
             self._rewind_branches(views)
-        parts = [
-            ",".join(b.number for b in found[0]),
-            ",".join(f"{np.exp(b.logp):.6f}" for b in found[0]),
-        ]
+        if self._part_last:
+            self._part = found[0]
+        else:
+            self._whole = found[0]
+        ids, probs = self._columns(self._whole[:top])
+        parts = [ids, probs]
         parts += [f"suffix_n={len(suffix)}", f"read_ms={read_ms:.0f}", f"out_ms={out_ms:.0f}"]
         parts.append(f"at_once={int(at_once is not None)}")
-        if len(found) > 1:
-            parts.append("alt_ids=" + ",".join(b.number for b in found[1]))
-            parts.append("alt_p=" + ",".join(f"{np.exp(b.logp):.6f}" for b in found[1]))
+        for name, beams in (("alt", found[1] if len(found) > 1 else []), ("recent", self._part)):
+            if beams:
+                ids, probs = self._columns(beams[:top])
+                parts += [f"{name}_ids={ids}", f"{name}_p={probs}"]
         return "\t".join(parts)
+
+    @staticmethod
+    def _columns(beams: list[Beam]) -> tuple[str, str]:
+        """番号と確率を、それぞれカンマ区切りにする。"""
+        return ",".join(b.number for b in beams), ",".join(f"{np.exp(b.logp):.6f}" for b in beams)
 
     def _fill_branches(self, views: list[View]) -> None:
         """枝がまだ一覧を持っていなければ、一覧の系列から丸ごと写す（一覧か判定を読んだあとの 1 回だけ）。"""

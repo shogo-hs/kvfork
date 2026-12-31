@@ -6,6 +6,9 @@
 予約番号を除いた 1 位が 2 本で同じ行なら、手がかりはあるとみなして予約番号を外す。並びも番号も違う 2 本が、
 手がかりの無いまま同じ行を選ぶことは少ないため。
 
+直近の文だけを読んだ答えもあれば、行の確率は 3 つの読みの平均にする。2 本の一覧はどちらも発話の全部を読むので、話が次の
+質問に移っても、終わった質問の行を選び続けることがあるため。手がかりの有無は、全部を読んだ 2 本だけで決める。
+
 1 位はいつも今の返事だけで決める。2 位から下は、同じ話の直前の返事にあった行も、確率を割り引いて候補に残す。
 話が数文字進んだだけで、有力だった行が上位から消えることがあるため。
 """
@@ -78,7 +81,8 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     2 本目の上位があれば、番号を 1 本目に直して、2 本の確率を平均する（片方にしか出ない番号は、もう片方を 0 とみる）。
     予約番号（9999）は平均ではなく低いほうを使い、片方の一覧で答えが見つかったときに上へ残らないようにする。
     予約番号を除いた 1 位が 2 本で同じ行なら、予約番号は返さない。
-    中身と関係なく出やすい番号（HABIT）は、もう片方の上位に同じ行が無ければ捨てる。一覧に無い番号も捨てる。
+    2 本がそろい、直近の文だけの読みもあれば、行の確率は 3 つの平均にする（予約番号の決め方は変えない）。
+    中身と関係なく出やすい番号（HABIT）は、ほかの番号で同じ行を挙げた読みが無ければ捨てる。一覧に無い番号も捨てる。
     これまでの返事（answer.before）の行は、確率を割り引いて 2 位から下に入れる。1 位と予約番号は今の返事だけで決め、
     今の返事に使える番号が無ければ何も返さない。
 
@@ -105,7 +109,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
 
 
 def _scores(answer: Answer, count: int) -> dict[str, float]:
-    """返事 1 つの 2 本の上位を、1 本目の番号ごとの確率にまとめる（これまでの返事は見ない）。
+    """返事 1 つの上位（一覧ごとと、直近の文だけの読み）を、1 本目の番号ごとの確率にまとめる（これまでの返事は見ない）。
 
     Args:
         answer: Q の返事。
@@ -115,16 +119,22 @@ def _scores(answer: Answer, count: int) -> dict[str, float]:
         1 本目の番号 → 確率。予約番号はそのまま入る。
     """
     second = reversed_numbers(count)
-    views = [_by_row(answer.ids, answer.probs, {number: number for number in second})]
+    same = {number: number for number in second}
+    views = [_by_row(answer.ids, answer.probs, same)]
     if answer.alt_ids:
         views.append(_by_row(answer.alt_ids, answer.alt_probs, second))
+    reads = list(views)
+    if answer.ids and answer.alt_ids and answer.recent_ids:
+        reads.append(_by_row(answer.recent_ids, answer.recent_probs, same))
     score: dict[str, float] = {}
-    for row in dict.fromkeys(row for view in views for row in view):
-        found = [view[row] for view in views if row in view]
-        if len(found) < len(views) and found[0][0] == HABIT:
+    for row in dict.fromkeys(row for read in reads for row in read):
+        if row == NONE:
+            score[row] = min(view[row][1] if row in view else 0.0 for view in views)
             continue
-        probs = [prob for _, prob in found] + [0.0] * (len(views) - len(found))
-        score[row] = min(probs) if row == NONE else sum(p / len(views) for p in probs)
+        found = [read[row] for read in reads if row in read]
+        if len(found) < len(reads) and all(number == HABIT for number, _ in found):
+            continue
+        score[row] = sum(prob / len(reads) for _, prob in found)
     leaders = [next((row for row in view if row != NONE), None) for view in views]
     if len(views) > 1 and leaders[0] is not None and leaders[0] == leaders[1]:
         score.pop(NONE, None)
