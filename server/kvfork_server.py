@@ -11,6 +11,7 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
   一覧は発話より前にあり、何を聞かれるかを知らずに読んだものなので、発話が文の終わりまで来たら、前の Q で有力だった行を、
   2 本目の一覧の別の枝で発話のあとに書き直し、その行の番号の確率も読む（見比べ。Fork._plan_check）。書き直すと、ほかの行を
   探す力と、答えが無いと見分ける力は弱まるので、見比べの答えは別に返し、呼ぶ側は上位の並び順にだけ使う。
+  前の Q に有力な行が無ければ、今の答えの上位が競っているときだけ、もう 1 回の decode で見比べる（Fork._check_now）。
 - 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
   トークンが「はい」である確率を読む。終わったら捨てる。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
@@ -102,6 +103,8 @@ CHECK_TOKENS = (
 CHECK_HEAD = (
     "\n\n# 一覧のうち、ここまでの発話に近そうな行（ほかの行のほうが合えば、その番号を答える）\n"
 )
+# 今の答えで読み直すときの前置き（行には 1 からの 1 桁の数字を振る）
+COMPARE_HEAD = "\n\n次のうち、発話にいちばん合うものを 1 桁の数字で答える。\n"
 RESERVED = "9999"  # 一覧の外の予約番号（「まだ手がかりが無い」）
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
 
@@ -299,17 +302,18 @@ def numbered_rows(text: str) -> dict[str, str]:
     return dict(re.findall(rf"^([0-9]{{{DIGITS}}})(?![0-9])(.*)$", text, re.MULTILINE))
 
 
-def near_rows(reads: list[tuple[dict[str, str], list[Beam]]]) -> list[str]:
-    """次の Q で見比べる行を、読んだ答えの上位から選ぶ。
+def near_rows(reads: list[tuple[dict[str, str], list[Beam]]], likely: float = LIKELY) -> list[str]:
+    """見比べる行を、読んだ答えの上位から選ぶ。
 
     番号の振り方は一覧ごとに違うので、行の文字でそろえて確率を平均する。有力な行がまだ無いとき（的外れな行を見せない
     ため）と、1 位が 2 位を大きく離しているとき（見比べても順番が替わらないため）は、どれも選ばない。
 
     Args:
         reads: 答えごとの、一覧の番号 → 行と、番号の上位。
+        likely: いちばん高い確率がこれを超えたときだけ選ぶ。
 
     Returns:
-        確率の高い順の行（番号より後ろ。MAX_TOP 件まで）。いちばん高い確率が LIKELY 以下か、2 番目がその CLOSE 倍に
+        確率の高い順の行（番号より後ろ。MAX_TOP 件まで）。いちばん高い確率が likely 以下か、2 番目がその CLOSE 倍に
         届かなければ空。
     """
     score: dict[str, float] = {}
@@ -319,7 +323,7 @@ def near_rows(reads: list[tuple[dict[str, str], list[Beam]]]) -> list[str]:
                 row = rows[b.number]
                 score[row] = score.get(row, 0.0) + float(np.exp(b.logp)) / len(reads)
     near = sorted(score, key=lambda row: -score[row])[:MAX_TOP]
-    if len(near) < 2 or score[near[0]] <= LIKELY or score[near[1]] < score[near[0]] * CLOSE:
+    if len(near) < 2 or score[near[0]] <= likely or score[near[1]] < score[near[0]] * CLOSE:
         return []
     return near
 
@@ -661,7 +665,7 @@ class Fork:
 
         Returns:
             返事の本文（番号のカンマ区切り、確率のカンマ区切り、内訳。2 本目があれば alt_ids・alt_p、直近の文だけを
-            読んだ答えがあれば recent_ids・recent_p、前の Q で有力だった行を見比べたら check_ids・check_p）。
+            読んだ答えがあれば recent_ids・recent_p、有力な行を見比べたら check_ids・check_p）。
 
         Raises:
             ValueError: 件数が範囲外か、読ませる文字が空の場合。
@@ -694,13 +698,16 @@ class Fork:
         else:
             self._whole = found[0]
         second = found[1] if len(found) > 1 else []
-        self._near = self._find_near(second)
+        self._near = self._find_near(second, LIKELY)
+        checked = check.beams() if check else []
+        if at_once and not check:  # 予想した行が無かったときだけ。1 回の Q で見比べるのは 1 度まで
+            checked = self._check_now(second, plain, tail)
         ids, probs = self._columns(self._whole[:top])
         parts = [ids, probs]
         parts += [f"suffix_n={len(suffix)}", f"read_ms={read_ms:.0f}", f"out_ms={out_ms:.0f}"]
         parts.append(f"at_once={int(at_once is not None)}")
         extra = (("alt", second[:top]), ("recent", self._part[:top]))
-        for name, beams in (*extra, ("check", check.beams() if check else [])):
+        for name, beams in (*extra, ("check", checked)):
             if beams:
                 ids, probs = self._columns(beams)
                 parts += [f"{name}_ids={ids}", f"{name}_p={probs}"]
@@ -711,13 +718,13 @@ class Fork:
         """番号と確率を、それぞれカンマ区切りにする。"""
         return ",".join(b.number for b in beams), ",".join(f"{np.exp(b.logp):.6f}" for b in beams)
 
-    def _find_near(self, second: list[Beam]) -> list[str]:
-        """今の答えから、次の Q で見比べる行を選ぶ（2 本目の一覧の答えが無ければ、どれも選ばない）。"""
+    def _find_near(self, second: list[Beam], likely: float) -> list[str]:
+        """今の答えから、見比べる行を選ぶ（2 本目の一覧の答えが無ければ、どれも選ばない）。"""
         if not second:
             return []
         first, other = self._views[0].rows, self._views[1].rows
         reads = [(first, self._whole), (other, second), (first, self._part)]
-        return near_rows([(rows, beams) for rows, beams in reads if beams])
+        return near_rows([(rows, beams) for rows, beams in reads if beams], likely)
 
     def _plan_check(self, views: list[View], plain: str, tail: str) -> Check | None:
         """発話が文の終わりまで来ていれば、前の Q で有力だった行の見比べを用意する。
@@ -737,23 +744,104 @@ class Fork:
         """
         if len(views) < 2 or len(self._near) < 2:
             return None
-        if not (self._said + plain).rstrip().endswith(tuple(ENDS)):
+        if not self._at_end(plain):
             return None
         v = views[1]
         numbers = {row: number for number, row in v.rows.items()}
         near = [numbers[row] for row in self._near if row in numbers]
+        parts = self._split_tail(plain, tail)
+        if parts is None:
+            return None
+        before, after = parts
+        for n in range(len(near), 1, -1):
+            text = CHECK_HEAD + "\n".join(number + v.rows[number] for number in reversed(near[:n]))
+            again = self._tokenize(text, special=False)
+            if len(again) <= CHECK_TOKENS:
+                return Check(v, near[:n], before + again + after, [0.0] * n)
+        return None
+
+    def _at_end(self, plain: str) -> bool:
+        """発話（途中の文字も含む）が、文の終わりまで来ているか。"""
+        return (self._said + plain).rstrip().endswith(tuple(ENDS))
+
+    def _split_tail(self, plain: str, tail: str) -> tuple[list[int], list[int]] | None:
+        """途中の文字と締めくくりを、行を書き直す場所（最初の制御トークンの前）で 2 つに分ける。無ければ None。"""
         end = self._tokenize(tail, special=True)
         control = (i for i, t in enumerate(end) if lc.llama_vocab_is_control(self._vocab, t))
         cut = next(control, None)
         if cut is None:
             return None
+        return self._tokenize(plain, special=False) + end[:cut], end[cut:]
+
+    def _check_now(self, second: list[Beam], plain: str, tail: str) -> list[Beam]:
+        """前の Q で有力な行が無く、見比べられなかったときに、今の答えの上位を見比べる。
+
+        発話が文の終わりまで来て、今の答えの上位が競っているときだけ、もう 1 回の decode で読む。並び順にしか使わない
+        ので、いちばん高い確率が低くても見比べる。行には 1 桁の数字を振り直し、次の 1 トークンの確率だけで決める。
+        書いた順の偏りが大きいので、逆の順に書いたものも 2 本目の一覧の枝で一緒に読み、2 つの確率の幾何平均をとる。
+
+        Args:
+            second: 今の Q の、2 本目の一覧の答え。
+            plain: 途中の文字。
+            tail: 締めくくり。
+
+        Returns:
+            2 本目の一覧の番号と確率（合わせて 1、高い順）。見比べないか、読めなければ空。
+        """
+        if not self._at_end(plain) or not second:
+            return []
+        if all(beams and beams[0].number == RESERVED for beams in (self._whole, second)):
+            return []  # 予約番号が 1 位なら、並び順は替えない
+        numbers = {row: number for number, row in self._views[1].rows.items()}
+        near = [row for row in self._find_near(second, likely=0.0) if row in numbers]
+        parts = self._split_tail(plain, tail)
+        if parts is None:
+            return []
         for n in range(len(near), 1, -1):
-            text = CHECK_HEAD + "\n".join(number + v.rows[number] for number in reversed(near[:n]))
-            again = self._tokenize(text, special=False)
-            if len(again) <= CHECK_TOKENS:
-                tokens = self._tokenize(plain, special=False) + end[:cut] + again + end[cut:]
-                return Check(v, near[:n], tokens, [0.0] * n)
-        return None
+            orders = [
+                self._tokenize(
+                    COMPARE_HEAD + "\n".join(f"{i}{row}" for i, row in enumerate(rows, 1)),
+                    special=False,
+                )
+                for rows in (near[:n], near[:n][::-1])
+            ]
+            if max(map(len, orders)) <= CHECK_TOKENS:
+                logps = self._compare(n, [parts[0] + text + parts[1] for text in orders])
+                found = [Beam(numbers[row], p) for row, p in zip(near, logps, strict=False)]
+                return sorted(found, key=lambda b: -b.logp)
+        return []
+
+    def _compare(self, count: int, orders: list[list[int]]) -> list[float]:
+        """行を元の順と逆の順に書いたものを、一覧 1 本ずつの枝に 1 回の decode で読ませ、行ごとの確率を合わせる。
+
+        Args:
+            count: 見比べる行の数。
+            orders: 元の順と逆の順の、途中の文字から締めくくりまでのトークン。
+
+        Returns:
+            元の順の、行ごとの対数確率（確率の合計は 1）。文脈に入らなければ空。
+        """
+        views = self._loaded()
+        tokens: list[int] = []
+        seqs: list[int] = []
+        at: list[int] = []
+        ends: list[int] = []
+        try:
+            for v, part in zip(views, orders, strict=True):
+                self._fork(v, v.live, v.first)
+                tokens += part
+                seqs += [v.first] * len(part)
+                at += range(v.n_live, v.n_live + len(part))
+                ends.append(len(tokens) - 1)
+            self._decode_rows(tokens, seqs, at, [i in ends for i in range(len(tokens))])
+            ahead, back = (self._digit_logps(i)[1 : count + 1] for i in ends)
+        except RuntimeError:  # 見比べられなくても、一覧から読んだ答えは返せる
+            return []
+        finally:
+            for v in views:
+                self._rewind(v, v.first)
+        logps = (ahead + back[::-1]) / 2
+        return [float(p) for p in logps - np.logaddexp.reduce(logps)]
 
     def _fill_branches(self, views: list[View]) -> None:
         """枝がまだ一覧を持っていなければ、一覧の系列から丸ごと写す（一覧か判定を読んだあとの 1 回だけ）。"""
