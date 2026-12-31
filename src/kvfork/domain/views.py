@@ -11,11 +11,14 @@
 
 1 位はいつも今の返事だけで決める。2 位から下は、同じ話の直前の返事にあった行も、確率を割り引いて候補に残す。
 話が数文字進んだだけで、有力だった行が上位から消えることがあるため。
+
+有力な行を発話のあとに書き直して見比べた答えもあれば、上位の行の並び順を決め直すのにだけ使う。書き直した行どうしは
+よく見分けられるが、ほかの行を探す力と、手がかりが無いと見分ける力は弱まるため。
 """
 
 from collections.abc import Sequence
 
-from kvfork.domain.protocol import NONE, Answer
+from kvfork.domain.protocol import MAX_TOP, NONE, Answer
 
 # 行の中身と関係なく出やすい番号（Qwen 3.8 27B で実測）。2 本目では別の行に当たるので、片方だけの支持は当てにしない
 HABIT = "0999"
@@ -85,6 +88,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     中身と関係なく出やすい番号（HABIT）は、ほかの番号で同じ行を挙げた読みが無ければ捨てる。一覧に無い番号も捨てる。
     これまでの返事（answer.before）の行は、確率を割り引いて 2 位から下に入れる。1 位と予約番号は今の返事だけで決め、
     今の返事に使える番号が無ければ何も返さない。
+    見比べた答え（answer.check_ids）があれば、最後に上位の行の並び順だけを決め直す（_reorder）。
 
     Args:
         answer: Q の返事。
@@ -93,7 +97,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
 
     Returns:
         (1 本目の番号, 確率) の、確率の高い順の上位 top 件。これまでの返事から残した行の確率は、
-        割り引いたあとの値で、1 位の確率を超えない。
+        割り引いたあとの値で、1 位の確率を超えない。見比べて並び順を替えたときも、順位ごとの確率は替えない。
     """
     ranked = sorted(_scores(answer, count).items(), key=lambda kv: -kv[1])
     if not ranked:
@@ -105,7 +109,33 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
             if row not in (first, NONE):
                 rest[row] = max(rest.get(row, 0.0), prob * KEEP**back)
     others = sorted(rest.items(), key=lambda kv: -kv[1])
-    return [(first, best), *((row, min(prob, best)) for row, prob in others)][:top]
+    found = [(first, best), *((row, min(prob, best)) for row, prob in others)]
+    return (_reorder(found[:MAX_TOP], answer, count) + found[MAX_TOP:])[:top]
+
+
+def _reorder(found: list[tuple[str, float]], answer: Answer, count: int) -> list[tuple[str, float]]:
+    """見比べた答えで、上位の行の並び順だけを決め直す。
+
+    見比べた行のあいだで、今の確率と、見比べた確率（合計を今の確率の合計にそろえる）を平均して並べる。返す行の顔ぶれ、
+    予約番号の順位、順位ごとの確率は替えない。予約番号が 1 位なら何もしない。
+
+    Args:
+        found: 今の答えの上位（確率の高い順）。
+        answer: Q の返事。
+        count: 一覧の行の数。
+
+    Returns:
+        並べ直した上位。
+    """
+    check = _by_row(answer.check_ids, answer.check_probs, reversed_numbers(count))
+    both = {row: prob for row, prob in found if row != NONE and row in check}
+    total = sum(check[row][1] for row in both)
+    if len(both) < 2 or total <= 0 or found[0][0] == NONE:
+        return found
+    scale = sum(both.values()) / total
+    score = {row: (both[row] + check[row][1] * scale) / 2 if row in both else p for row, p in found}
+    rows = iter(sorted((row for row, _ in found if row != NONE), key=lambda row: -score[row]))
+    return [(row if row == NONE else next(rows), prob) for row, prob in found]
 
 
 def _scores(answer: Answer, count: int) -> dict[str, float]:

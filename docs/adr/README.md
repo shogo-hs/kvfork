@@ -15,3 +15,5 @@
 - [0002: テンプレートの設計の決まりを引き継ぐ](./0002-adopt-template-baseline.md) - 承認済み(accepted)
 - [0003: kvfork を利用先から切り出し、プログラム（server）とクライアント（client）に分ける](./0003-split-server-and-client.md) - 承認済み(accepted)
 - [0004: 1 本目の一覧では、発話の全部と直近の文だけを交代で読む](./0004-read-whole-talk-and-recent-sentence-in-turns.md) - 承認済み(accepted)
+- [0005: 発話の続きは、全部の系列に 1 回の decode で足す](./0005-add-talk-to-all-sequences-at-once.md) - 承認済み(accepted)
+- [0006: 有力な行を発話のあとで見比べ、上位の並び順にだけ使う](./0006-check-likely-rows-for-order-only.md) - 承認済み(accepted)

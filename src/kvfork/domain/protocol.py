@@ -24,6 +24,9 @@ class Answer:
         recent_ids: 発話のうち直近の文だけを読んだときの、1 本目の一覧の番号（その読みが無ければ空）。
             1 本目の一覧で発話の全部を読むのと交代で読むので、ids とのどちらかは 1 つ前の Q の時点の答えになる。
         recent_probs: recent_ids と同じ並びの確率。
+        check_ids: 前の Q で有力だった行を発話のあとに書き直し、もう一度見比べさせた番号（2 本目の一覧の番号。
+            見比べなければ空）。書き直した行に寄りやすいので、上位の並び順にだけ使う。
+        check_probs: check_ids と同じ並びの確率（上 3 桁まで。3 桁が同じ番号どうしは等分）。
         before: 同じ話のこれまでの返事（新しい順に MAX_BEFORE 個まで。クライアントが添える）。
     """
 
@@ -33,6 +36,8 @@ class Answer:
     alt_probs: tuple[float, ...] = ()
     recent_ids: tuple[str, ...] = ()
     recent_probs: tuple[float, ...] = ()
+    check_ids: tuple[str, ...] = ()
+    check_probs: tuple[float, ...] = ()
     before: tuple[Answer, ...] = ()
 
 
@@ -78,7 +83,8 @@ def parse_answer(fields: Sequence[str]) -> Answer:
         fields: 番号のカンマ区切り、確率のカンマ区切り、内訳（名前=値）の欄。
 
     Returns:
-        番号と確率。2 本目の一覧があれば alt_ids・alt_probs、直近の文だけの読みがあれば recent_ids・recent_probs も入る。
+        番号と確率。2 本目の一覧があれば alt_ids・alt_probs、直近の文だけの読みがあれば recent_ids・recent_probs、
+        見比べがあれば check_ids・check_probs も入る。
 
     Raises:
         ValueError: 欄が足りないか、番号と確率の数が合わない場合。
@@ -89,7 +95,8 @@ def parse_answer(fields: Sequence[str]) -> Answer:
     info = dict(x.split("=", 1) for x in fields[2:] if "=" in x)
     alt_ids, alt_probs = _numbers(info.get("alt_ids", ""), info.get("alt_p", ""))
     recent_ids, recent_probs = _numbers(info.get("recent_ids", ""), info.get("recent_p", ""))
-    return Answer(ids, probs, alt_ids, alt_probs, recent_ids, recent_probs)
+    check_ids, check_probs = _numbers(info.get("check_ids", ""), info.get("check_p", ""))
+    return Answer(ids, probs, alt_ids, alt_probs, recent_ids, recent_probs, check_ids, check_probs)
 
 
 def parse_probs(fields: Sequence[str]) -> list[float]:
