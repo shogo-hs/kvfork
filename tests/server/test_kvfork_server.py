@@ -84,29 +84,30 @@ def test_limits_match_the_client() -> None:
 @pytest.mark.parametrize(
     ("views", "gen", "seqs", "recent", "gen_head", "work"),
     [
-        (1, False, ((0, 2, 1),), None, None, range(2, 7)),
-        (1, True, ((0, 4, 1),), None, 2, range(4, 9)),
-        (2, False, ((0, 5, 1), (2, 8, 3)), 4, None, range(5, 11)),
-        (2, True, ((0, 7, 1), (2, 10, 3)), 4, 5, range(7, 13)),
+        (1, False, ((0, 2, 1, 0),), None, None, range(2, 7)),
+        (1, True, ((0, 4, 1, 0),), None, 2, range(4, 9)),
+        (2, False, ((0, 5, 1, 0), (2, 8, 3, 3)), 4, None, range(5, 14)),
+        (2, True, ((0, 7, 1, 0), (2, 10, 3, 3)), 4, 5, range(7, 16)),
     ],
 )
 def test_sequences_are_packed_and_the_branches_share_the_work_area(
     views: int,
     gen: bool,
-    seqs: tuple[tuple[int, int, int], ...],
+    seqs: tuple[tuple[int, int, int, int], ...],
     recent: int | None,
     gen_head: int | None,
     work: range,
 ) -> None:
     lay = program.layout(views, gen)
     assert (lay.views, lay.recent, lay.gen_head, lay.work) == (seqs, recent, gen_head, work)
-    kept = [s for base, _, live in lay.views for s in (base, live)]
+    kept = [s for base, _, live, _ in lay.views for s in (base, live)]
     if lay.recent is not None:
         kept.append(lay.recent)
     if lay.gen_head is not None:
         kept += [lay.gen_head, lay.gen_head + 1]
     assert sorted([*kept, *lay.work]) == list(range(lay.n_seq))  # 重ならず、隙間も無い
-    branches = [s for _, first, _ in lay.views for s in range(first, first + program.MAX_TOP)]
+    views_ = [program.View(*v) for v in lay.views]
+    branches = [s for v in views_ for s in (*v.branches, *v.checks)]
     assert len(set(branches)) == len(branches)  # 2 本の一覧の枝は同時に使うので、重ねない
     assert set(branches) <= set(lay.work)  # 残す系列を枝で上書きしない
     assert len(lay.work) > program.JUDGE_AT_ONCE  # 判定の頭と候補が入る
@@ -345,7 +346,7 @@ def text_fork(monkeypatch: pytest.MonkeyPatch, views: int) -> tuple[Any, dict[in
 
 def with_branches(f: Any, before: dict[int, str]) -> dict[int, str]:
     """Q のあとの系列の中身。枝はどれも一覧だけを持ち、一覧と発話の系列は変わらない。"""
-    return before | {seq: before[v.base] for v in f._views for seq in v.branches}
+    return before | {seq: before[v.base] for v in f._views for seq in (*v.branches, *v.checks)}
 
 
 @pytest.mark.parametrize(
@@ -473,12 +474,12 @@ def test_the_list_is_copied_to_the_branches_only_once(
         v.firsts = firsts
     whole = copies_from_the_start(f, monkeypatch)
     first = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
-    assert whole == [(v.base, seq) for v in f._views for seq in v.branches]
+    assert whole == [(v.base, seq) for v in f._views for seq in (*v.branches, *v.checks)]
     for v in f._views:  # 発話が伸びても、一覧は写し直さない
         f._feed([ord("続")], v.live, v.n_live)
         v.n_live += 1
     second = f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t")
-    assert len(whole) == 2 * MAX_TOP
+    assert len(whole) == 3 * MAX_TOP  # 番号の枝が 2 本ぶんと、見比べの枝
     assert parse_answer(first) != parse_answer(second)
     want = plain_beam(kv[f._views[0].live] + SUFFIX, 3, firsts or tuple(range(10)))
     assert list(parse_answer(second).ids) == [n for n, _ in want]
@@ -519,7 +520,7 @@ def test_a_new_second_list_replaces_the_one_in_the_branches(
     f._feed = fresh_feed
     text = "別の長い一覧\n0000 住所\n0001 返品\n1000 料金\n1001 解約\n9000 予約\n9999 （まだ）\n"
     f.load_alt(text)
-    assert not set(alt.branches) & set(kv)  # 前の一覧を残さない（文脈を占める）
+    assert not {*alt.branches, *alt.checks} & set(kv)  # 前の一覧を残さない（文脈を占める）
     answer = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
     assert list(answer.alt_ids) == [n for n, _ in plain_beam(text + SUFFIX, 3, (0, 1, 9))]
 
@@ -841,3 +842,111 @@ def test_loading_a_list_remembers_its_first_digits(monkeypatch: pytest.MonkeyPat
     f._feed = lambda toks, seq, pos: None
     f.load("一覧\n0000 住所\n0001 料金\n9999 （まだ）\n")
     assert (f._views[0].firsts, f._views[0].lone) == ((0,), {9: NONE})
+
+
+def test_near_rows_are_matched_by_text_and_averaged_over_the_reads() -> None:
+    def beams(*found: tuple[str, float]) -> list[Any]:
+        return [program.Beam(n, math.log(p)) for n, p in found]
+
+    first = {"0000": " 住所", "0001": " 料金", "0002": " 解約", "0003": " 返品", NONE: " （まだ）"}
+    second = {"0000": " 返品", "0001": " 解約", "0002": " 料金", "0003": " 住所", NONE: " （まだ）"}
+    reads = [
+        (first, beams(("0001", 0.3), ("0000", 0.2), (NONE, 0.9))),
+        (second, beams(("0002", 0.3), ("0001", 0.6), ("7777", 0.9))),  # 一覧に無い番号は見ない
+    ]
+    assert program.near_rows(reads) == [" 料金", " 解約", " 住所"]  # 0.3・0.3・0.1
+    assert program.near_rows([*reads, (first, beams(("0003", 0.9)))])[0] == " 返品"
+    likely = [(first, beams(("0001", program.LIKELY)))]
+    assert program.near_rows(likely) == []  # 超えるまでは選ばない
+    assert program.near_rows([]) == []
+
+
+def check_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[int, str], list[int]]:
+    """どの番号にも行があり、2 本目は逆の並びの Fork（制御トークンは締めくくりの字だけ）。"""
+    f, kv, calls = text_fork(monkeypatch, 2)
+    for k, v in enumerate(f._views):
+        v.firsts = (0, 1)
+        v.rows = {f"{n:04d}": f" 行{1999 - n if k else n}" for n in range(2000)} | {NONE: " まだ"}
+    control = lambda _v, t: t == ord(SUFFIX[-1])  # noqa: E731
+    monkeypatch.setattr(program.lc, "llama_vocab_is_control", control, raising=False)
+    return f, kv, calls
+
+
+def test_likely_rows_are_written_after_the_talk_and_read_in_the_same_decodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, calls = check_fork(monkeypatch)
+    before = dict(kv)
+    plain = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    assert plain.check_ids == ()
+    f._near = [" 行1", " 行5", " 行800"]  # 2 本目の 1998・1994・1199
+    calls.clear()
+    got = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    assert (got.ids, got.probs) == (plain.ids, plain.probs)  # 探す答えには混ぜない
+    assert (got.alt_ids, got.alt_probs) == (plain.alt_ids, plain.alt_probs)
+    assert len(calls) == 3  # 読む回数は増えない
+    assert kv == with_branches(f, before)
+    # 1 位を最後に置いて、会話の区切りの前に書く
+    rows = "1199 行800\n1994 行5\n1998 行1"
+    text = before[f._views[1].live] + SUFFIX[:-1] + program.CHECK_HEAD + rows + SUFFIX[-1]
+    want = {}
+    for number, same in [("1998", 2), ("1994", 2), ("1199", 1)]:  # 読むのは 3 桁目まで
+        logp = sum(_logps(text + number[:i])[int(number[i])] for i in range(3))
+        want[number] = math.exp(logp) / same
+    assert dict(zip(got.check_ids, got.check_probs, strict=True)) == pytest.approx(want, abs=1e-6)
+    assert list(got.check_probs) == sorted(got.check_probs, reverse=True)
+
+
+def test_numbers_with_the_same_head_share_the_probability() -> None:
+    check = program.Check(program.View(0, 1, 4), ["0011", "0012", "0021"], [], [0.0] * 3)
+    for digits in ([0.5] * 10, [0.5] * 10, [0.1, 0.6, 0.2, *[0.0125] * 7]):
+        check.score([np.log(digits)] * 3)
+    probs = {b.number: math.exp(b.logp) for b in check.beams()}
+    assert probs == pytest.approx({"0011": 0.075, "0012": 0.075, "0021": 0.05})
+
+
+def test_the_rows_to_check_come_from_the_last_answer_and_go_with_the_talk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, _, _ = check_fork(monkeypatch)
+    monkeypatch.setattr(program, "LIKELY", 0.0)
+
+    def ask() -> Any:
+        return parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+
+    first, second = ask(), ask()
+    assert first.check_ids == ()
+    score: dict[str, float] = {}
+    for n, p in zip(first.ids, first.probs, strict=True):
+        score[n] = score.get(n, 0) + p
+    for n, p in zip(first.alt_ids, first.alt_probs, strict=True):
+        n = f"{1999 - int(n):04d}"
+        score[n] = score.get(n, 0) + p
+    top = sorted(score, key=lambda n: -score[n])[:3]
+    assert {f"{1999 - int(n):04d}" for n in second.check_ids} == set(top)
+    f.reset()
+    assert ask().check_ids == ()
+
+
+def test_rows_are_not_checked_when_there_is_no_room_or_nothing_to_compare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = check_fork(monkeypatch)
+    before = dict(kv)
+
+    def checked(near: list[str], plain: str = SUFFIX[:-1], tail: str = SUFFIX[-1]) -> int:
+        f._near = near
+        got = parse_answer(f.ask(3, plain, tail).split("\t"))
+        assert kv == with_branches(f, before)
+        return len(got.check_ids)
+
+    near = [" 行1", " 行5", " 行800"]
+    assert checked(near) == 3
+    assert checked(near[:1]) == 0  # 1 件では比べられない
+    assert checked([" 行1", " 無い行"]) == 0
+    assert checked(near, tail="締め") == 0  # 会話の区切りが無い
+    assert checked(near, plain="あ" * 60) == 0  # 1 桁目から順に読む長さ
+    full = len(program.CHECK_HEAD + "1199 行800\n1994 行5\n1998 行1")
+    for limit, want in [(full, 3), (full - 1, 2), (full - len("1199 行800\n") - 1, 0)]:
+        monkeypatch.setattr(program, "CHECK_TOKENS", limit)  # 長ければ、確率の低い行から外す
+        assert checked(near) == want

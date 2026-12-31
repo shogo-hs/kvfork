@@ -1,5 +1,7 @@
 """命令の文字の逃がし方・返事の読み方・一覧の番号と 2 本の合わせ方を確かめる。"""
 
+from dataclasses import replace
+
 import pytest
 
 from kvfork import (
@@ -40,6 +42,11 @@ def test_parse_answer_reads_the_recent_sentence_alone() -> None:
     assert parse_answer(fields) == Answer(
         ("0001",), (1.0,), ("0002",), (0.7,), ("0003", "0001"), (0.6, 0.2)
     )
+
+
+def test_parse_answer_reads_the_checked_rows() -> None:
+    got = parse_answer(["0001", "1.0", "check_ids=0002,0003", "check_p=0.6,0.2"])
+    assert got == Answer(("0001",), (1.0,), check_ids=("0002", "0003"), check_probs=(0.6, 0.2))
 
 
 def test_parse_answer_rejects_a_broken_reply() -> None:
@@ -178,3 +185,51 @@ def test_merge_drops_the_habit_number_of_the_same_list_read_twice() -> None:
     assert merge(same, 1100, 3) == [("0005", pytest.approx(0.1)), ("9999", 0.0)]
     backed = Answer(("0999",), (0.6,), ("0100",), (0.3,), ("0005",), (0.3,))
     assert [row for row, _ in merge(backed, 1100, 1)] == ["0999"]
+
+
+def test_merge_uses_the_checked_rows_only_to_order_the_top() -> None:
+    # 5 行の一覧: 見比べの番号は 2 本目のもの（0004 は 1 本目の 0000、0003 は 0001）
+    ids, probs = ("0000", "0001", "0002"), (0.4, 0.3, 0.1)
+    assert merge(Answer(ids, probs, check_ids=("0003", "0004"), check_probs=(0.5, 0.3)), 5, 3) == [
+        ("0001", 0.4),  # 順位ごとの確率は替えない
+        ("0000", 0.3),
+        ("0002", 0.1),
+    ]
+    # 見比べた確率の大きさではなく割合を使う。差が小さければ、今の順番のまま
+    for scale in (1.0, 0.01):
+        check = (0.5 * scale, 0.4 * scale)
+        got = merge(Answer(ids, probs, check_ids=("0003", "0004"), check_probs=check), 5, 3)
+        assert [row for row, _ in got] == ["0000", "0001", "0002"]
+    # 上位に無い行は足さず、比べる行が 1 件なら替えない
+    for others in (("0000", "0003"), ("7777", "0003")):
+        got = merge(Answer(ids, probs, check_ids=others, check_probs=(0.1, 0.9)), 5, 3)
+        assert [row for row, _ in got] == ["0000", "0001", "0002"]
+    zero = Answer(ids, probs, check_ids=("0003", "0004"), check_probs=(0.0, 0.0))
+    assert [row for row, _ in merge(zero, 5, 3)] == ["0000", "0001", "0002"]
+
+
+def test_merge_orders_the_top_before_cutting_it() -> None:
+    answer = Answer(
+        ("0000", "0001"), (0.4, 0.3), check_ids=("0003", "0004"), check_probs=(0.9, 0.1)
+    )
+    assert merge(answer, 5, 1) == [("0001", 0.4)]
+
+
+def test_merge_keeps_no_clue_where_it_is_when_rows_are_checked() -> None:
+    middle = Answer(
+        ("0000", "9999", "0001"),
+        (0.5, 0.3, 0.2),
+        check_ids=("0003", "0004"),
+        check_probs=(0.9, 0.1),
+    )
+    assert merge(middle, 5, 3) == [("0001", 0.5), ("9999", 0.3), ("0000", 0.2)]
+    first = replace(middle, ids=("9999", "0000", "0001"))
+    assert merge(first, 5, 3) == [("9999", 0.5), ("0000", 0.3), ("0001", 0.2)]
+    # 予約番号を見比べに入れても、行とは比べない
+    odd = Answer(("0000", "9999"), (0.5, 0.3), check_ids=("9999", "0004"), check_probs=(0.9, 0.1))
+    assert merge(odd, 5, 3) == [("0000", 0.5), ("9999", 0.3)]
+
+
+def test_merge_does_not_reuse_the_check_of_an_older_answer() -> None:
+    old = Answer(("0001",), (0.2,), check_ids=("0003", "0004"), check_probs=(0.9, 0.1))
+    assert merge(Answer(("0000",), (0.5,), before=(old,)), 5, 3) == [("0000", 0.5), ("0001", 0.1)]
