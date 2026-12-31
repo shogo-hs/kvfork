@@ -8,9 +8,9 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
   2 本とも発話の全部を読むので、話が次の質問に移っても、終わった質問の行を選び続けることがある。そこで発話に文の
   切れ目があれば、1 本目の一覧では「発話の全部」と「直近の文だけ」を Q ごとに交代で読み、読まなかったほうは 1 つ前の
   Q の答えを使い回す（1 回に読む量を増やさずに、3 つの答えを返す）。発話の続きは、どの系列にも 1 回の decode で足す。
-  一覧は発話より前にあり、何を聞かれるかを知らずに読んだものなので、前の Q で有力だった行だけは、2 本目の一覧の別の枝で
-  発話のあとに書き直し、その行の番号の確率も読む（見比べ。Fork._plan_check）。書き直すと、ほかの行を探す力と、答えが
-  無いと見分ける力は弱まるので、見比べの答えは別に返し、呼ぶ側は上位の並び順にだけ使う。
+  一覧は発話より前にあり、何を聞かれるかを知らずに読んだものなので、発話が文の終わりまで来たら、前の Q で有力だった行を、
+  2 本目の一覧の別の枝で発話のあとに書き直し、その行の番号の確率も読む（見比べ。Fork._plan_check）。書き直すと、ほかの行を
+  探す力と、答えが無いと見分ける力は弱まるので、見比べの答えは別に返し、呼ぶ側は上位の並び順にだけ使う。
 - 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
   トークンが「はい」である確率を読む。終わったら捨てる。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
@@ -88,8 +88,12 @@ DIGITS = 4  # 番号の桁数
 STEP = 32  # 書き出しで 1 命令に作るトークンの上限（先読みと判定をこれ以上待たせない）
 AT_ONCE_ROWS = 100  # Q をまとめて読むときの、一覧 1 本の行の上限（27B で測ると、このあたりから順に読むほうが速い）
 RECENT = 40  # 直近の文として読ませる最低の文字数（短い結びの文だけにならないようにする）
+ENDS = "。？！?!"  # 文の終わりの記号
 LIKELY = (
     0.2  # 前の Q の 1 位の確率がこれを超えたら、上位の行を見比べる（当てずっぽうの行を見せない）
+)
+CLOSE = (
+    0.2  # 前の Q の 2 位の確率が 1 位のこの割合に届かなければ、見比べない（順番はまず替わらない）
 )
 CHECK_TOKENS = (
     100  # 書き直す文の上限（27B では 1 トークンで約 1ms 延びるので、長い行が並んでも遅らせない）
@@ -298,14 +302,15 @@ def numbered_rows(text: str) -> dict[str, str]:
 def near_rows(reads: list[tuple[dict[str, str], list[Beam]]]) -> list[str]:
     """次の Q で見比べる行を、読んだ答えの上位から選ぶ。
 
-    番号の振り方は一覧ごとに違うので、行の文字でそろえて確率を平均する。有力な行がまだ無いときは、的外れな行を見せない
-    ように、どれも選ばない。
+    番号の振り方は一覧ごとに違うので、行の文字でそろえて確率を平均する。有力な行がまだ無いとき（的外れな行を見せない
+    ため）と、1 位が 2 位を大きく離しているとき（見比べても順番が替わらないため）は、どれも選ばない。
 
     Args:
         reads: 答えごとの、一覧の番号 → 行と、番号の上位。
 
     Returns:
-        確率の高い順の行（番号より後ろ。MAX_TOP 件まで）。いちばん高い確率が LIKELY 以下なら空。
+        確率の高い順の行（番号より後ろ。MAX_TOP 件まで）。いちばん高い確率が LIKELY 以下か、2 番目がその CLOSE 倍に
+        届かなければ空。
     """
     score: dict[str, float] = {}
     for rows, beams in reads:
@@ -313,9 +318,10 @@ def near_rows(reads: list[tuple[dict[str, str], list[Beam]]]) -> list[str]:
             if b.number != RESERVED and b.number in rows:
                 row = rows[b.number]
                 score[row] = score.get(row, 0.0) + float(np.exp(b.logp)) / len(reads)
-    if max(score.values(), default=0.0) <= LIKELY:
+    near = sorted(score, key=lambda row: -score[row])[:MAX_TOP]
+    if len(near) < 2 or score[near[0]] <= LIKELY or score[near[1]] < score[near[0]] * CLOSE:
         return []
-    return sorted(score, key=lambda row: -score[row])[:MAX_TOP]
+    return near
 
 
 def first_digits(text: str) -> tuple[tuple[int, ...], dict[int, str]]:
@@ -348,7 +354,7 @@ def recent_start(text: str) -> int:
     Returns:
         文の終わりの記号のすぐ後ろのうち、残りが RECENT 字以上になる、いちばん後ろの位置。無ければ 0。
     """
-    ends = (m.end() for m in re.finditer(r"[。？！?!]", text))
+    ends = (m.end() for m in re.finditer(f"[{ENDS}]", text))
     return max((end for end in ends if len(text) - end >= RECENT), default=0)
 
 
@@ -714,8 +720,9 @@ class Fork:
         return near_rows([(rows, beams) for rows, beams in reads if beams])
 
     def _plan_check(self, views: list[View], plain: str, tail: str) -> Check | None:
-        """前の Q で有力だった行の見比べを用意する。
+        """発話が文の終わりまで来ていれば、前の Q で有力だった行の見比べを用意する。
 
+        文の途中では、見比べても 1 位の当たりはほとんど増えず、返事が遅くなるだけなので見比べない。
         書き直す場所は、締めくくりが発話を閉じたあと、最初の制御トークン（会話の区切り）の前。1 位を最後に置く。
         書き直した行どうしの比べにだけ使うので、予約番号の行は添えない。長すぎるときは、確率の低い行から外す。
         枝にだけ読ませるので、有力な行が替わっても発話は読み直さない。
@@ -726,9 +733,11 @@ class Fork:
             tail: 締めくくり。
 
         Returns:
-            見比べ。比べる行が 2 件に満たないか、書く場所が無ければ None。
+            見比べ。文の途中か、比べる行が 2 件に満たないか、書く場所が無ければ None。
         """
         if len(views) < 2 or len(self._near) < 2:
+            return None
+        if not (self._said + plain).rstrip().endswith(tuple(ENDS)):
             return None
         v = views[1]
         numbers = {row: number for number, row in v.rows.items()}

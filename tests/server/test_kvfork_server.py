@@ -861,6 +861,18 @@ def test_near_rows_are_matched_by_text_and_averaged_over_the_reads() -> None:
     assert program.near_rows([]) == []
 
 
+def test_rows_are_not_near_when_the_top_one_is_far_ahead() -> None:
+    def near(second: float) -> list[str]:
+        beams = [program.Beam("0000", math.log(0.5)), program.Beam("0001", math.log(second))]
+        return list(program.near_rows([({"0000": " 住所", "0001": " 料金"}, beams)]))
+
+    assert near(0.11) == [" 住所", " 料金"]
+    assert near(0.09) == []  # 1 位の 2 割に届かない
+
+
+SAID = "途。"  # 文の終わりまで来た、途中の文字
+
+
 def check_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[int, str], list[int]]:
     """どの番号にも行があり、2 本目は逆の並びの Fork（制御トークンは締めくくりの字だけ）。"""
     f, kv, calls = text_fork(monkeypatch, 2)
@@ -877,18 +889,18 @@ def test_likely_rows_are_written_after_the_talk_and_read_in_the_same_decodes(
 ) -> None:
     f, kv, calls = check_fork(monkeypatch)
     before = dict(kv)
-    plain = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    plain = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
     assert plain.check_ids == ()
     f._near = [" 行1", " 行5", " 行800"]  # 2 本目の 1998・1994・1199
     calls.clear()
-    got = parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+    got = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
     assert (got.ids, got.probs) == (plain.ids, plain.probs)  # 探す答えには混ぜない
     assert (got.alt_ids, got.alt_probs) == (plain.alt_ids, plain.alt_probs)
     assert len(calls) == 3  # 読む回数は増えない
     assert kv == with_branches(f, before)
     # 1 位を最後に置いて、会話の区切りの前に書く
     rows = "1199 行800\n1994 行5\n1998 行1"
-    text = before[f._views[1].live] + SUFFIX[:-1] + program.CHECK_HEAD + rows + SUFFIX[-1]
+    text = before[f._views[1].live] + SAID + program.CHECK_HEAD + rows + SUFFIX[-1]
     want = {}
     for number, same in [("1998", 2), ("1994", 2), ("1199", 1)]:  # 読むのは 3 桁目まで
         logp = sum(_logps(text + number[:i])[int(number[i])] for i in range(3))
@@ -912,7 +924,7 @@ def test_the_rows_to_check_come_from_the_last_answer_and_go_with_the_talk(
     monkeypatch.setattr(program, "LIKELY", 0.0)
 
     def ask() -> Any:
-        return parse_answer(f.ask(3, SUFFIX[:-1], SUFFIX[-1]).split("\t"))
+        return parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
 
     first, second = ask(), ask()
     assert first.check_ids == ()
@@ -934,7 +946,7 @@ def test_rows_are_not_checked_when_there_is_no_room_or_nothing_to_compare(
     f, kv, _ = check_fork(monkeypatch)
     before = dict(kv)
 
-    def checked(near: list[str], plain: str = SUFFIX[:-1], tail: str = SUFFIX[-1]) -> int:
+    def checked(near: list[str], plain: str = SAID, tail: str = SUFFIX[-1]) -> int:
         f._near = near
         got = parse_answer(f.ask(3, plain, tail).split("\t"))
         assert kv == with_branches(f, before)
@@ -950,3 +962,16 @@ def test_rows_are_not_checked_when_there_is_no_room_or_nothing_to_compare(
     for limit, want in [(full, 3), (full - 1, 2), (full - len("1199 行800\n") - 1, 0)]:
         monkeypatch.setattr(program, "CHECK_TOKENS", limit)  # 長ければ、確率の低い行から外す
         assert checked(near) == want
+
+
+def test_rows_are_checked_only_at_the_end_of_a_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _, _ = check_fork(monkeypatch)
+
+    def checked(said: str, plain: str) -> bool:
+        f._said, f._near = said, [" 行1", " 行5"]
+        return bool(parse_answer(f.ask(3, plain, SUFFIX[-1]).split("\t")).check_ids)
+
+    assert checked("料金は？", "")  # 確定した発話だけで終わっている
+    assert checked("料金", "は。 ")  # 途中の文字まで足すと終わっている
+    assert not checked("料金は", "")
+    assert not checked("料金は？", "あと")  # 次の文が始まっている
