@@ -49,6 +49,11 @@ def test_parse_answer_reads_the_checked_rows() -> None:
     assert got == Answer(("0001",), (1.0,), check_ids=("0002", "0003"), check_probs=(0.6, 0.2))
 
 
+def test_parse_answer_reads_the_confirmed_rows() -> None:
+    got = parse_answer(["9999", "0.5", "fit_ids=0002,0003", "fit_p=0.9,0.2"])
+    assert got == Answer(("9999",), (0.5,), fit_ids=("0002", "0003"), fit_probs=(0.9, 0.2))
+
+
 def test_parse_answer_rejects_a_broken_reply() -> None:
     with pytest.raises(ValueError, match="形"):
         parse_answer(["0001"])
@@ -233,3 +238,28 @@ def test_merge_keeps_no_clue_where_it_is_when_rows_are_checked() -> None:
 def test_merge_does_not_reuse_the_check_of_an_older_answer() -> None:
     old = Answer(("0001",), (0.2,), check_ids=("0003", "0004"), check_probs=(0.9, 0.1))
     assert merge(Answer(("0000",), (0.5,), before=(old,)), 5, 3) == [("0000", 0.5), ("0001", 0.1)]
+
+
+def test_merge_lifts_a_confirmed_row_over_no_clue() -> None:
+    ids, probs = ("9999", "0001", "0002"), (0.5, 0.25, 0.1)
+
+    def fit(*found: float) -> list[tuple[str, float]]:
+        return merge(Answer(ids, probs, fit_ids=("0001", "0002"), fit_probs=found), 5, 3)
+
+    # 一覧で競っていた行ほど、弱い「はい」でも足りる（線は 0.5 × 0.02 = 0.01）
+    assert fit(0.039, 0.09) == [("9999", 0.5), ("0001", 0.25), ("0002", 0.1)]
+    assert fit(0.04, 0.0) == [("0001", 0.5), ("0002", 0.1)]  # 予約番号を外し、その確率を引き継ぐ
+    assert fit(0.0, 0.11) == [("0002", 0.5), ("0001", 0.25)]
+    # どちらも線を超えたら、「はい」だけでも今の確率だけでもなく、掛けた値の高いほうを上げる
+    assert fit(0.3, 0.7) == [("0001", 0.5), ("0002", 0.1)]
+    assert fit(0.3, 0.8) == [("0002", 0.5), ("0001", 0.25)]
+
+
+def test_merge_uses_the_confirmed_rows_only_when_there_is_no_clue() -> None:
+    ids, fits = ("0002", "0004"), (0.9, 0.9)
+    row_first = Answer(("0001", "9999", "0002"), (0.5, 0.2, 0.1), fit_ids=ids, fit_probs=fits)
+    assert merge(row_first, 5, 3) == [("0001", 0.5), ("9999", 0.2), ("0002", 0.1)]
+    unseen = Answer(
+        ("9999", "0001"), (0.5, 0.2), fit_ids=ids, fit_probs=fits
+    )  # 今の答えに無い行は足さない
+    assert merge(unseen, 5, 3) == [("9999", 0.5), ("0001", 0.2)]

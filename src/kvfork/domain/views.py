@@ -14,6 +14,9 @@
 
 有力な行を発話のあとに書き直して見比べた答えもあれば、上位の行の並び順を決め直すのにだけ使う。書き直した行どうしは
 よく見分けられるが、ほかの行を探す力と、手がかりが無いと見分ける力は弱まるため。
+
+予約番号が 1 位でも、上位の行を 1 件ずつ確かめた答えがあれば、一覧で予約番号とどれだけ競っていたかと掛け合わせ、
+両方を合わせて答えになりそうな行を 1 位に上げて、予約番号を外す。
 """
 
 from collections.abc import Sequence
@@ -22,6 +25,8 @@ from kvfork.domain.protocol import MAX_TOP, NONE, Answer
 
 # 行の中身と関係なく出やすい番号（Qwen 3.8 27B で実測）。2 本目では別の行に当たるので、片方だけの支持は当てにしない
 HABIT = "0999"
+# 1 件ずつ確かめた「はい」の確率 × 一覧での確率が、予約番号の確率のこの割合以上なら、答えになるとみなす
+FITS = 0.02
 KEEP = 0.5  # これまでの返事の行の確率に、1 回さかのぼるごとに掛ける割合
 
 
@@ -88,6 +93,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     中身と関係なく出やすい番号（HABIT）は、ほかの番号で同じ行を挙げた読みが無ければ捨てる。一覧に無い番号も捨てる。
     これまでの返事（answer.before）の行は、確率を割り引いて 2 位から下に入れる。1 位と予約番号は今の返事だけで決め、
     今の返事に使える番号が無ければ何も返さない。
+    予約番号が 1 位でも、確かめて答えになるとみなせる行（answer.fit_ids）があれば、その行を 1 位にし、予約番号は返さない。
     見比べた答え（answer.check_ids）があれば、最後に上位の行の並び順だけを決め直す（_reorder）。
 
     Args:
@@ -99,7 +105,7 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
         (1 本目の番号, 確率) の、確率の高い順の上位 top 件。これまでの返事から残した行の確率は、
         割り引いたあとの値で、1 位の確率を超えない。見比べて並び順を替えたときも、順位ごとの確率は替えない。
     """
-    ranked = sorted(_scores(answer, count).items(), key=lambda kv: -kv[1])
+    ranked = _lift(sorted(_scores(answer, count).items(), key=lambda kv: -kv[1]), answer)
     if not ranked:
         return []
     first, best = ranked[0]
@@ -111,6 +117,31 @@ def merge(answer: Answer, count: int, top: int) -> list[tuple[str, float]]:
     others = sorted(rest.items(), key=lambda kv: -kv[1])
     found = [(first, best), *((row, min(prob, best)) for row, prob in others)]
     return (_reorder(found[:MAX_TOP], answer, count) + found[MAX_TOP:])[:top]
+
+
+def _lift(ranked: list[tuple[str, float]], answer: Answer) -> list[tuple[str, float]]:
+    """予約番号が 1 位のとき、1 件ずつ確かめて答えになるとみなせる行を 1 位に上げ、予約番号を外す。
+
+    一覧から選ばせた確率と、1 件だけを見せた「はい」の確率は、別の読み方で得た手がかりなので掛け合わせる。一覧で予約番号と
+    競っていた行は「はい」が弱くても上げ、一覧でほとんど選ばれなかった行は「はい」が強いときだけ上げる。
+
+    Args:
+        ranked: 今の答え（確率の高い順）。
+        answer: Q の返事。
+
+    Returns:
+        並べ直した答え。上げるのは、掛け合わせた値がいちばん高い 1 行だけ。それが線（FITS）に届かなければそのまま。
+        上げた行の確率は、外した予約番号の確率にする（_reorder と同じく、1 位の確率は替えない）。
+    """
+    yes = dict(zip(answer.fit_ids, answer.fit_probs, strict=True))
+    both = {row: prob * yes[row] for row, prob in ranked if row in yes}
+    if not both or ranked[0][0] != NONE:
+        return ranked
+    none = ranked[0][1]
+    lifted = max(both, key=lambda row: both[row])
+    if both[lifted] < none * FITS:
+        return ranked
+    return [(lifted, none), *(kv for kv in ranked if kv[0] not in (NONE, lifted))]
 
 
 def _reorder(found: list[tuple[str, float]], answer: Answer, count: int) -> list[tuple[str, float]]:

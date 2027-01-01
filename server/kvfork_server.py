@@ -13,7 +13,8 @@ llama.cpp を llama-cpp-python の低レベルの口（C の API をそのまま
   探す力と、答えが無いと見分ける力は弱まるので、見比べの答えは別に返し、呼ぶ側は上位の並び順にだけ使う。
   前の Q に有力な行が無ければ、今の答えの上位が競っているときだけ、もう 1 回の decode で見比べる（Fork._check_now）。
 - 判定: 指示と発話の文字を 1 つの系列に読ませ、候補を JUDGE_AT_ONCE 件ずつ枝分かれさせて末尾だけを読ませ、次の
-  トークンが「はい」である確率を読む。終わったら捨てる。
+  トークンが「はい」である確率を読む。終わったら捨てる。先読みで、発話が文の終わりまで来たのに「まだ手がかりが無い」が
+  1 位のときも、上位の行が答えになるかをこの読み方で確かめる（一覧の無い短い文脈で読む。Fork._confirm_rows）。
 - 書き出し（--gen のときだけ）: 指示文の頭を頭の系列に読ませて残し（同じ頭なら読み直さない）、そのコピー（書き出しの
   系列）に続きを読ませて、貪欲法で文章を作る。1 命令で作るのは STEP トークンまでで、続きは次の命令で作る（書き出しの
   系列を命令の間で持ち越す）。1 命令で長く GPU を占めると、先読みと判定が待たされるため。
@@ -106,6 +107,17 @@ CHECK_HEAD = (
 # 今の答えで読み直すときの前置き（行には 1 からの 1 桁の数字を振る）
 COMPARE_HEAD = "\n\n次のうち、発話にいちばん合うものを 1 桁の数字で答える。\n"
 RESERVED = "9999"  # 一覧の外の予約番号（「まだ手がかりが無い」）
+SEEN = 0.02  # 予約番号が 1 位のとき、確率がこれを超える行だけを判定に回す
+CONFIRM_TALK = 800  # 判定に回すときに読ませる発話の、末尾の文字数
+# 予約番号が 1 位のときの判定の頭と、行ごとの続き
+CONFIRM_HEAD = """\
+あなたは窓口の担当者の補助です。相手の話と、用意してある FAQ 1 件が与えられます。
+FAQ の回答で相手の質問に答えられるかを判定します。対象（制度・施設・会社・人・数値）と観点（方法・理由・時期・額・場所・条件・見通し）が
+質問と合っていれば「はい」。対象か観点が違うなら「いいえ」。相手が複数のことを聞いているときは、そのうち 1 つに答えられれば「はい」。「はい」か「いいえ」だけで答えます。
+
+相手の話（ここまでの文字）: 「{talk}」
+"""
+CONFIRM_ROW = "FAQ の質問: {row}\nこの FAQ は、相手の質問の答えになりますか。"
 KV_TYPES = ("q8_0", "f16")  # KV キャッシュの型（--kv）
 
 
@@ -349,6 +361,45 @@ def first_digits(text: str) -> tuple[tuple[int, ...], dict[int, str]]:
     return tuple(d for d in by_first if d not in lone), lone
 
 
+def row_scores(reads: list[tuple[dict[str, str], list[Beam]]]) -> dict[str, float]:
+    """読んだ答えの上位の確率を、行ごとに平均する（番号の振り方は一覧ごとに違うので、行の文字でそろえる）。
+
+    Args:
+        reads: 答えごとの、一覧の番号 → 行と、番号の上位。
+
+    Returns:
+        行（番号より後ろ）→ 確率の平均。確率の高い順。予約番号と、一覧に無い番号は入らない。
+    """
+    score: dict[str, float] = {}
+    for rows, beams in reads:
+        for b in beams:
+            if b.number != RESERVED and b.number in rows:
+                row = rows[b.number]
+                score[row] = score.get(row, 0.0) + float(np.exp(b.logp)) / len(reads)
+    return dict(sorted(score.items(), key=lambda kv: -kv[1]))
+
+
+def doubtful_rows(reads: list[tuple[dict[str, str], list[Beam]]]) -> list[str]:
+    """予約番号が 1 位のときに、答えになるかを確かめる行を選ぶ。
+
+    予約番号の確率は、発話の全部を読んだ 2 つの答えの低いほうとみる（呼ぶ側の合わせ方と同じ）。
+
+    Args:
+        reads: 答えごとの、一覧の番号 → 行と、番号の上位。初めの 2 つが、発話の全部を読んだ答え。
+
+    Returns:
+        確率が SEEN を超える行（確率の高い順に、1 回で判定できる JUDGE_AT_ONCE 件まで）。予約番号が 1 位でなければ空。
+    """
+    none = min(
+        next((float(np.exp(b.logp)) for b in beams if b.number == RESERVED), 0.0)
+        for _, beams in reads[:2]
+    )
+    score = row_scores(reads)
+    if none < max(score.values(), default=0.0):
+        return []
+    return [row for row, p in score.items() if p > SEEN][:JUDGE_AT_ONCE]
+
+
 def recent_start(text: str) -> int:
     """発話のうち、直近の文が始まる位置を決める。
 
@@ -449,6 +500,7 @@ class Fork:
         # 書き出しの途中（位置・次のトークン・作った数・上限）
         self._gen: dict[str, int] | None = None
         self._out = b""
+        self._opening = ""  # 会話の書式の始まり
 
     def _forget(self) -> None:
         """発話と、使い回す答えを忘れる。"""
@@ -545,6 +597,10 @@ class Fork:
             v.loaded = v.ready = False
         self._head, self._gen = "", None  # 書き出しの系列も消えた
         n = self._load_view(self._views[0], text)
+        # 会話の書式の始まり（「<|im_start|>user」のような 1 行目）。書式つきでなければ空
+        first = self._tokenize(text[:64], special=True)[:1]
+        special = any(lc.llama_vocab_is_control(self._vocab, token) for token in first)
+        self._opening = text[: text.find("\n") + 1] if special else ""
         return f"n={n}\t" + self.reset()
 
     def load_alt(self, text: str) -> str:
@@ -657,6 +713,7 @@ class Fork:
         """発話までの状態を枝分かれさせ、番号の上位と確率を読む（2 本目の一覧があれば、同じ batch で 2 本とも読む）。
 
         1 本目の一覧で、発話の全部と直近の文だけのどちらを読むかは _take_turn が決め、読まなかったほうは前の Q の答えを返す。
+        文の終わりで予約番号が 1 位なら、上位の行を確かめて fit_ids・fit_p も返す（_confirm_rows）。
 
         Args:
             top: 返す件数（1〜MAX_TOP）。
@@ -706,8 +763,9 @@ class Fork:
         parts = [ids, probs]
         parts += [f"suffix_n={len(suffix)}", f"read_ms={read_ms:.0f}", f"out_ms={out_ms:.0f}"]
         parts.append(f"at_once={int(at_once is not None)}")
+        fits = self._confirm_rows(second, plain, tail)
         extra = (("alt", second[:top]), ("recent", self._part[:top]))
-        for name, beams in (*extra, ("check", checked)):
+        for name, beams in (*extra, ("check", checked), ("fit", fits)):
             if beams:
                 ids, probs = self._columns(beams)
                 parts += [f"{name}_ids={ids}", f"{name}_p={probs}"]
@@ -1111,15 +1169,64 @@ class Fork:
         if not 1 <= len(cands) <= MAX_JUDGE or not all(cands):
             raise ValueError(f"候補は 1〜{MAX_JUDGE} 件で、空の候補は送れません")
         started = time.perf_counter()
+        probs, n_head = self._yes_probs(head, cands)
+        ms = (time.perf_counter() - started) * 1000
+        return ",".join(f"{p:.6f}" for p in probs) + f"\thead_n={n_head}\tread_ms={ms:.0f}"
+
+    def _yes_probs(self, head: str, cands: list[str]) -> tuple[list[float], int]:
+        """作業場所を空けて判定し、候補ごとの「はい」の確率と、頭のトークン数を返す（枝の一覧は次の Q で写し直す）。"""
         self._rm(self._work)  # 番号の枝に残した一覧を消して、判定に使う
         for v in self._views:
             v.ready = False
         try:
-            probs, n_head = self._judge(head, cands)
+            return self._judge(head, cands)
         finally:  # 失敗しても判定の系列を残さない（残すと、同じ系列を使う先読みの枝を作れない）
             self._rm(self._work)
-        ms = (time.perf_counter() - started) * 1000
-        return ",".join(f"{p:.6f}" for p in probs) + f"\thead_n={n_head}\tread_ms={ms:.0f}"
+
+    def _closing(self, tail: str) -> int | None:
+        """締めくくりのうち、最初の制御トークン（会話の区切り）が始まる文字の位置（無ければ None）。"""
+        before = b""
+        for token in self._tokenize(tail, special=True):
+            if lc.llama_vocab_is_control(self._vocab, token):
+                return len(before.decode())
+            before += self._piece(token)
+        return None
+
+    def _confirm_rows(self, second: list[Beam], plain: str, tail: str) -> list[Beam]:
+        """文の終わりで予約番号が 1 位なら、上位の行が答えになるかを、一覧の無い短い文脈で 1 件ずつ確かめる。
+
+        長い一覧から選ばせると、答えの行があっても「まだ手がかりが無い」に寄ることがあるため。文の途中では、聞きたいことが
+        まだ言われていないので確かめない。会話の書式は、一覧の先頭の 1 行（会話の始まり）と締めくくりから借りる。
+
+        Args:
+            second: 2 本目の一覧の、今の答え（一覧が 1 本なら空。そのときは確かめない）。
+            plain: 途中の文字。
+            tail: 締めくくり。
+
+        Returns:
+            確かめた行の 1 本目の番号と「はい」の対数確率。確かめなければ空。
+        """
+        talk = self._said + plain
+        if not second or not self._opening or not talk.rstrip().endswith(tuple(ENDS)):
+            return []
+        first, other = self._views[0].rows, self._views[1].rows
+        reads = [(first, self._whole), (other, second), (first, self._part)]
+        rows = doubtful_rows([(rows, beams) for rows, beams in reads if beams])
+        cut = self._closing(tail)
+        if not rows or cut is None:
+            return []
+        head = self._opening + CONFIRM_HEAD.replace("{talk}", talk[-CONFIRM_TALK:])
+        cands = [CONFIRM_ROW.replace("{row}", row.strip()) + tail[cut:] for row in rows]
+        try:
+            probs, _ = self._yes_probs(head, cands)
+        except (RuntimeError, ValueError):
+            return []  # 文脈の残りが少ないときなど。番号の答えは読めているので、そのまま返す
+        numbers = {row: number for number, row in first.items()}
+        return [
+            Beam(numbers[row], float(np.log(max(p, 1e-9))))
+            for row, p in zip(rows, probs, strict=True)
+            if row in numbers
+        ]
 
     def _judge(self, head: str, cands: list[str]) -> tuple[list[float], int]:
         head_seq, room = self._work[0], self._work[1 : 1 + JUDGE_AT_ONCE]

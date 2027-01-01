@@ -784,6 +784,119 @@ def test_judge_and_ask_take_turns_in_the_work_area(
     assert answers[0] == answers[1] and probs[0] == probs[1]
 
 
+def test_doubtful_rows_are_chosen_only_when_no_clue_leads() -> None:
+    def beams(*found: tuple[str, float]) -> list[Any]:
+        return [program.Beam(n, math.log(p)) for n, p in found]
+
+    first = {"0000": "甲", "0001": "乙", "0002": "丙", NONE: "まだ"}
+    other = {"0000": "丙", "0001": "乙", "0002": "甲", NONE: "まだ"}
+    whole = beams((NONE, 0.6), ("0000", 0.3), ("0001", 0.03))
+    reads = [(first, whole), (other, beams((NONE, 0.2), ("0002", 0.08)))]
+    assert program.doubtful_rows(reads) == ["甲"]  # 甲 0.19 は 0.2 に届かず、乙 0.015 は低すぎる
+    reads[1] = (other, beams((NONE, 0.18), ("0002", 0.08)))
+    assert program.doubtful_rows(reads) == []  # 低いほうの 0.18 が 1 位でない
+    reads[1] = (other, beams(("0002", 0.08)))
+    assert program.doubtful_rows(reads) == []  # 片方だけの 9999 は数えない
+    # 直近の文だけの読みは、行の確率にだけ使う
+    reads = [
+        (first, beams((NONE, 0.6))),
+        (other, beams((NONE, 0.5))),
+        (first, beams(("0001", 0.9))),
+    ]
+    assert program.doubtful_rows(reads) == ["乙"]
+    rows = {f"{n:04d}": f"行{n}" for n in range(6)}
+    many = beams((NONE, 0.5), *((n, 0.05 + int(n) / 1000) for n in rows))
+    assert program.doubtful_rows([(rows, many)] * 2) == ["行5", "行4", "行3", "行2"]
+
+
+def confirm_fork(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[int, str], list[int]]:
+    """判定もできる check_fork。上位の 2 行を確かめることにしてある。"""
+    f, kv, calls = check_fork(monkeypatch)
+    f._yes, f._no, f._opening = 1, 0, "<始>\n"
+    f._logits = lambda row: [0.0, _yes_logit(f._digit_logps(row))]
+    f._piece = lambda t: chr(t).encode()
+    feed = f._feed
+
+    def fresh_feed(toks: list[int], seq: int, pos: int) -> None:
+        kv.setdefault(seq, "")
+        feed(toks, seq, pos)
+
+    f._feed = fresh_feed
+    monkeypatch.setattr(program, "doubtful_rows", lambda _reads: [" 行5", " 行800"])
+    return f, kv, calls
+
+
+def test_doubtful_rows_are_confirmed_without_the_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(program, "CLOSE", 2.0)  # 見比べを止めて、読んだ回数を数えやすくする
+    f, kv, calls = confirm_fork(monkeypatch)
+    before = dict(kv)
+    f._said = "古" * program.CONFIRM_TALK
+    got = parse_answer(f.ask(3, SAID, "閉" + SUFFIX[-1]).split("\t"))
+    assert len(calls) == 3 + 2  # 番号を選ぶ 3 回と、判定の頭と候補
+    talk = "古" * (program.CONFIRM_TALK - len(SAID)) + SAID  # 末尾だけを読ませる
+    head = "<始>\n" + program.CONFIRM_HEAD.replace("{talk}", talk)
+    want = {
+        n: 1 / (1 + math.exp(-_yes_logit(_logps(head + ask + SUFFIX[-1]))))
+        for n, ask in [
+            ("0005", program.CONFIRM_ROW.replace("{row}", "行5")),
+            ("0800", program.CONFIRM_ROW.replace("{row}", "行800")),
+        ]
+    }
+    assert dict(zip(got.fit_ids, got.fit_probs, strict=True)) == pytest.approx(want, abs=1e-6)
+    assert kv == before  # 判定の系列も、枝の一覧も残さない
+    again = parse_answer(f.ask(3, SAID, "閉" + SUFFIX[-1]).split("\t"))
+    assert (again.alt_ids, again.alt_probs) == (got.alt_ids, got.alt_probs)  # 枝は次に写し直す
+
+
+def test_rows_are_confirmed_only_at_the_end_of_a_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, kv, _ = confirm_fork(monkeypatch)
+    before = dict(kv)
+
+    def confirmed(plain: str = SAID, tail: str = SUFFIX[-1]) -> bool:
+        return bool(parse_answer(f.ask(3, plain, tail).split("\t")).fit_ids)
+
+    assert confirmed()
+    assert not confirmed(plain="途")
+    assert not confirmed(tail="締め")  # 会話の区切りが無い
+    f._opening = ""
+    assert not confirmed()  # 会話の書式が分からない
+    f._opening = "<始>\n"
+    second, f._views[1].loaded = f._views[1].loaded, False
+    assert not confirmed()  # 一覧が 1 本だけ
+    f._views[1].loaded = second
+    assert confirmed()
+    assert kv == before
+
+
+def test_ask_still_answers_when_the_rows_cannot_be_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = confirm_fork(monkeypatch)
+    before = dict(kv)
+
+    def full(*_: Any) -> None:
+        raise RuntimeError("文脈が足りない")
+
+    f._judge = full
+    got = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
+    assert len(got.ids) == 3
+    assert got.fit_ids == ()
+    assert kv == before
+
+
+@pytest.mark.parametrize(("control", "want"), [(True, "<始>役\n"), (False, "")])
+def test_loading_a_list_remembers_how_the_chat_opens(
+    monkeypatch: pytest.MonkeyPatch, control: bool, want: str
+) -> None:
+    f, _ = bare_fork(monkeypatch, 1, gen=False)
+    monkeypatch.setattr(program.lc, "llama_memory_clear", lambda *_: None, raising=False)
+    monkeypatch.setattr(program.lc, "llama_vocab_is_control", lambda *_: control, raising=False)
+    f._tokenize = lambda text, special: [ord(c) for c in text]
+    f._feed = lambda *_: None
+    f.load("<始>役\n指示\n0000 質問")
+    assert f._opening == want
+
+
 def test_judge_rejects_no_candidates_and_too_many(monkeypatch: pytest.MonkeyPatch) -> None:
     f, _, _ = judge_fork(monkeypatch)
     for cands in ([], ["候補"] * (MAX_JUDGE + 1), ["候補", ""]):
@@ -838,6 +951,7 @@ def test_a_long_ending_is_read_in_order(monkeypatch: pytest.MonkeyPatch) -> None
 def test_loading_a_list_remembers_its_first_digits(monkeypatch: pytest.MonkeyPatch) -> None:
     f, _ = bare_fork(monkeypatch, 1, gen=False)
     monkeypatch.setattr(program.lc, "llama_memory_clear", lambda _m, _d: None, raising=False)
+    monkeypatch.setattr(program.lc, "llama_vocab_is_control", lambda *_: False, raising=False)
     f._tokenize = lambda text, special: list(text)
     f._feed = lambda toks, seq, pos: None
     f.load("一覧\n0000 住所\n0001 料金\n9999 （まだ）\n")
