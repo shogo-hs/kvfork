@@ -17,3 +17,4 @@
 - [0004: 1 本目の一覧では、発話の全部と直近の文だけを交代で読む](./0004-read-whole-talk-and-recent-sentence-in-turns.md) - 承認済み(accepted)
 - [0005: 発話の続きは、全部の系列に 1 回の decode で足す](./0005-add-talk-to-all-sequences-at-once.md) - 承認済み(accepted)
 - [0006: 有力な行を発話のあとで見比べ、上位の並び順にだけ使う](./0006-check-likely-rows-for-order-only.md) - 承認済み(accepted)
+- [0007: 見比べる行を前の返事から選べなかったときだけ、今の返事の上位を読み直す](./0007-compare-again-when-no-row-was-expected.md) - 承認済み(accepted)

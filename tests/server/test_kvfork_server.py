@@ -890,7 +890,6 @@ def test_likely_rows_are_written_after_the_talk_and_read_in_the_same_decodes(
     f, kv, calls = check_fork(monkeypatch)
     before = dict(kv)
     plain = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
-    assert plain.check_ids == ()
     f._near = [" 行1", " 行5", " 行800"]  # 2 本目の 1998・1994・1199
     calls.clear()
     got = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
@@ -926,6 +925,7 @@ def test_the_rows_to_check_come_from_the_last_answer_and_go_with_the_talk(
     def ask() -> Any:
         return parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
 
+    monkeypatch.setattr(f, "_check_now", lambda *_: [])  # 前の答えから選ぶほうだけを見る
     first, second = ask(), ask()
     assert first.check_ids == ()
     score: dict[str, float] = {}
@@ -944,6 +944,7 @@ def test_rows_are_not_checked_when_there_is_no_room_or_nothing_to_compare(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     f, kv, _ = check_fork(monkeypatch)
+    monkeypatch.setattr(f, "_check_now", lambda *_: [])
     before = dict(kv)
 
     def checked(near: list[str], plain: str = SAID, tail: str = SUFFIX[-1]) -> int:
@@ -975,3 +976,91 @@ def test_rows_are_checked_only_at_the_end_of_a_sentence(monkeypatch: pytest.Monk
     assert checked("料金", "は。 ")  # 途中の文字まで足すと終わっている
     assert not checked("料金は", "")
     assert not checked("料金は？", "あと")  # 次の文が始まっている
+
+
+def reads(f: Any, monkeypatch: pytest.MonkeyPatch, whole: Any, second: Any) -> None:
+    """一覧から読んだ答えを、決めた番号と確率に差し替える。"""
+    beams = [[program.Beam(n, math.log(p)) for n, p in found] for found in (whole, second)]
+    monkeypatch.setattr(f, "_ask_at_once", lambda *_: (beams, 0.0))
+
+
+CLOSE_READS = ([("0001", 0.1), ("0005", 0.06)], [("1994", 0.02), ("1199", 0.05)])
+
+
+def test_close_rows_of_this_answer_are_compared_when_none_were_expected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, calls = check_fork(monkeypatch)
+    before = dict(kv)
+    reads(f, monkeypatch, *CLOSE_READS)  # 行1 0.05・行5 0.04・行800 0.025。どれも LIKELY より低い
+    got = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
+    assert len(calls) == 1  # 2 つの順を 1 回で読む
+    assert kv == with_branches(f, before)
+    near = [" 行1", " 行5", " 行800"]
+    texts = [
+        before[v.live]
+        + SAID
+        + program.COMPARE_HEAD
+        + "\n".join(f"{i}{row}" for i, row in enumerate(rows, 1))
+        + SUFFIX[-1]
+        for v, rows in zip(f._views, (near, near[::-1]), strict=True)
+    ]
+    ahead, back = (_logps(text) for text in texts)
+    weight = [math.exp((ahead[i] + back[4 - i]) / 2) for i in (1, 2, 3)]
+    want = {n: w / sum(weight) for n, w in zip(("1998", "1994", "1199"), weight, strict=True)}
+    assert dict(zip(got.check_ids, got.check_probs, strict=True)) == pytest.approx(want, abs=1e-6)
+    assert list(got.check_probs) == sorted(got.check_probs, reverse=True)
+
+
+@pytest.mark.parametrize(
+    ("whole", "second", "plain", "tail", "count"),
+    [
+        (*CLOSE_READS, SAID, SUFFIX[-1], 3),
+        (*CLOSE_READS, "途", SUFFIX[-1], 0),  # 文の途中
+        (*CLOSE_READS, SAID, "締め", 0),  # 会話の区切りが無い
+        ([("0001", 0.5)], [("1998", 0.5), ("1994", 0.1)], SAID, SUFFIX[-1], 0),  # 離れている
+        ([(NONE, 0.5), ("0001", 0.1)], [(NONE, 0.5), ("1994", 0.1)], SAID, SUFFIX[-1], 0),
+        ([(NONE, 0.5), ("0001", 0.1)], [("1994", 0.1)], SAID, SUFFIX[-1], 2),  # 片方だけ 9999
+    ],
+)
+def test_rows_are_compared_only_when_the_order_can_change(
+    monkeypatch: pytest.MonkeyPatch, whole: Any, second: Any, plain: str, tail: str, count: int
+) -> None:
+    f, _, calls = check_fork(monkeypatch)
+    reads(f, monkeypatch, whole, second)
+    got = parse_answer(f.ask(3, plain, tail).split("\t"))
+    assert (len(got.check_ids), len(calls)) == (count, int(count > 0))
+
+
+def test_expected_rows_are_not_compared_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    f, _, calls = check_fork(monkeypatch)
+    f._near = [" 行1", " 行5"]
+    f.ask(3, SAID, SUFFIX[-1])
+    assert len(calls) == 3
+
+
+def test_long_rows_are_left_out_and_a_failed_comparison_keeps_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f, kv, _ = check_fork(monkeypatch)
+    before = dict(kv)
+    reads(f, monkeypatch, *CLOSE_READS)
+
+    def ask() -> Any:
+        got = parse_answer(f.ask(3, SAID, SUFFIX[-1]).split("\t"))
+        assert kv == with_branches(f, before)
+        f._near = []
+        return got
+
+    full = len(program.COMPARE_HEAD + "1 行1\n2 行5\n3 行800")
+    for limit, want in [(full, 3), (full - 1, 2), (full - len("\n3 行800") - 1, 0)]:
+        monkeypatch.setattr(program, "CHECK_TOKENS", limit)
+        assert len(ask().check_ids) == want
+    monkeypatch.setattr(program, "CHECK_TOKENS", full)
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("文脈が足りない")
+
+    monkeypatch.setattr(f, "_decode_rows", broken)
+    got = ask()
+    assert (got.ids, got.check_ids) == (("0001", "0005"), ())
