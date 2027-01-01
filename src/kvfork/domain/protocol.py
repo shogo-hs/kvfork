@@ -29,6 +29,9 @@ class Answer:
         check_probs: check_ids と同じ並びの確率（前の Q の行なら、上 3 桁まで。3 桁が同じ番号どうしは
             等分。今の Q の行なら、見比べた行の中での割合）。
         before: 同じ話のこれまでの返事（新しい順に MAX_BEFORE 個まで。クライアントが添える）。
+        fit_ids: 「まだ手がかりが無い」が 1 位だったときに、答えになるかを 1 件ずつ確かめた行の番号（1 本目の一覧の
+            番号。確かめなければ空）。
+        fit_probs: fit_ids と同じ並びの、答えになる（「はい」の）確率。行どうしで足しても 1 にならない。
     """
 
     ids: tuple[str, ...]
@@ -40,6 +43,8 @@ class Answer:
     check_ids: tuple[str, ...] = ()
     check_probs: tuple[float, ...] = ()
     before: tuple[Answer, ...] = ()
+    fit_ids: tuple[str, ...] = ()
+    fit_probs: tuple[float, ...] = ()
 
 
 def escape(text: str) -> str:
@@ -85,7 +90,7 @@ def parse_answer(fields: Sequence[str]) -> Answer:
 
     Returns:
         番号と確率。2 本目の一覧があれば alt_ids・alt_probs、直近の文だけの読みがあれば recent_ids・recent_probs、
-        見比べがあれば check_ids・check_probs も入る。
+        見比べがあれば check_ids・check_probs、1 件ずつ確かめた行があれば fit_ids・fit_probs も入る。
 
     Raises:
         ValueError: 欄が足りないか、番号と確率の数が合わない場合。
@@ -97,7 +102,19 @@ def parse_answer(fields: Sequence[str]) -> Answer:
     alt_ids, alt_probs = _numbers(info.get("alt_ids", ""), info.get("alt_p", ""))
     recent_ids, recent_probs = _numbers(info.get("recent_ids", ""), info.get("recent_p", ""))
     check_ids, check_probs = _numbers(info.get("check_ids", ""), info.get("check_p", ""))
-    return Answer(ids, probs, alt_ids, alt_probs, recent_ids, recent_probs, check_ids, check_probs)
+    fit_ids, fit_probs = _numbers(info.get("fit_ids", ""), info.get("fit_p", ""))
+    return Answer(
+        ids,
+        probs,
+        alt_ids,
+        alt_probs,
+        recent_ids,
+        recent_probs,
+        check_ids,
+        check_probs,
+        fit_ids=fit_ids,
+        fit_probs=fit_probs,
+    )
 
 
 def parse_probs(fields: Sequence[str]) -> list[float]:
